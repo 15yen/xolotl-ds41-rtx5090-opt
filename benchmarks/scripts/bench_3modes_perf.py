@@ -31,11 +31,11 @@ Phases:
 
 Usage:
   Run live benchmark:
-    python local/benchmarks/bench_3modes_perf.py --out local/benchmarks/perf_3modes_identical.json
+    python3 benchmarks/scripts/bench_3modes_perf.py --out benchmarks/results/perf_3modes_identical.json
   Print Markdown summary table from saved JSON:
-    python local/benchmarks/bench_3modes_perf.py --summary local/benchmarks/perf_3modes_identical.json
+    python3 benchmarks/scripts/bench_3modes_perf.py --summary benchmarks/results/perf_3modes_identical.json
   Offline self-test (CPU-only, no GPU / no port 8150):
-    python local/benchmarks/bench_3modes_perf.py --self-test
+    python3 benchmarks/scripts/bench_3modes_perf.py --self-test
 """
 from __future__ import annotations
 

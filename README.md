@@ -4,7 +4,7 @@ RTX 5090 single-GPU optimization patch series, reproducible 3-tier memory config
 
 > 日本語版ドキュメント: [docs/README.ja.md](docs/README.ja.md)
 
-This repository is a lightweight companion to upstream [`Indras-Mirror/Xolotl`](https://github.com/Indras-Mirror/Xolotl) (pinned base commit `cdb98208d750c1b6edbf99dad71f3ddaad018186`). It contains **no model weights or raw logs**—only:
+This repository is a lightweight companion to upstream [`Indras-Mirror/Xolotl`](https://github.com/Indras-Mirror/Xolotl) (pinned base commit `ae7d6c8555740510bd9658f436b96a2f02291b80`). It contains **no model weights or raw logs**—only:
 - **`patches/`**: 7 clean, topic-scoped `git am` patches + vendored `llama.cpp` patch (`6050b467c07a95c7b87debd4ddac2f8ba8d9b807`) + hardened `apply-patches.sh` (SHA-256 verification, strict base-commit checks, worktree dry-run, automatic rollback)
 - **`artifacts/`**: Small non-weight routing/calibration artifacts (`rank-ista-1214-opt.bin`, `dspark-1214-opt-counts.txt`) + [artifacts/README.md](artifacts/README.md) with formats, SHA-256 checksums, and from-scratch regeneration instructions
 - **`configs/`**: Generalized Blackwell `sm_120a` build script, dual-NVMe blob/artifact prep script (`prepare-artifacts-and-blobs.sh`), launcher (`engine.sh.example`), and Vision / Vision+LoRA JSON profiles
@@ -29,7 +29,7 @@ Model: **`ISTA-DASLab` `DeepSeek-V4.1-Flash-1214` GSQ-RCO `IQ2_XXS` (2.00 bpw)**
 | **2,557-tok `-exact` Determinism SHA-256** | `f3707f1749642bd0` | **`f3707f1749642bd0`** | **Bit-exact under fixed state**² |
 | **Non-Duplicated Memory-Resident Experts** | ~8,798 unique | **10,739 unique** (2,558 VRAM + 9,089 RAM, `skip_head=1650`) | **>92% unbiased mass** |
 
-¹ *Short Greedy (`T=0`) `Opt v4` figures (`91.42 / 95.35 tok/s`) are from the identical-condition 3-mode run (`perf_3modes_identical.json`, 6 trials × 256 tok); the separate Stock→`Opt v4` A/B run in Section 6 measured `88.51 / 99.29 tok/s` mean.*  
+¹ *Short Greedy (`T=0`) `Opt v4` figures (`91.42 / 95.35 tok/s`) are from the identical-condition 3-mode run (`perf_3modes_identical.json`, 6 trials × 256 tok); the separate Stock→`Opt v4` A/B run in Section 7 measured `88.51 / 99.29 tok/s` mean.*  
 ² *See Section 3 ("Numerical Semantics & Verification Scope") for exact definitions of bitwise-identical paths, distributional lossless speculative verification, and active quantization flags.*
 
 ---
@@ -40,10 +40,12 @@ To fit a 763B MoE model efficiently on a single 32 GB GPU + **96 GB DDR5 physica
 
 1. **Tier 1 — GPU VRAM (RTX 5090, 32 GB GDDR7)**:
    - Vision encoder runs in standby CPU RAM (`per_image: true, standby: true, lend_mib: 3200`) → **0 MiB idle VRAM** during text inference.
+   - Text-only profiles can omit `--vision` and raise `--arena-gib` from `72.5` (Vision) to **`73.5`** (Text-only) within the same `MemoryMax=89G` cgroup limit.
    - Asymmetric DSpark drafter keep set **`80,56,44`** (180 experts vs uniform 192), measured from bundled `artifacts/dspark-1214-opt-counts.txt` (`1,521` routed picks per MTP layer) for **98.22% / 99.34% / 100.00%** layer coverage.
    - Holds **~2,558–2,567** hottest experts (depending on Vision / LoRA profile) plus dense weights, KV cache (`--kv-fp4`), and CUDA Pass Graphs (`DS41_PASS_GRAPH_MIB=768`).
 2. **Tier 2 — Non-Duplicated Pinned DDR5 Arena (72.5 GiB Vision / 73.5 GiB Text)**:
-   - `--arena-skip-resident` + `STRATA_ARENA_DEDUP=1` + **`STRATA_ARENA_SKIP_HEAD=1650`** excludes only the top 1,650 never-evicted VRAM experts (~13.2 GiB) from the pinned RAM arena.
+   - `--arena-skip-resident` + `STRATA_ARENA_DEDUP=1` + **`STRATA_ARENA_SKIP_HEAD=1650`** (expanded from `1300` in `Opt v2`, which held 10,083 unique experts) excludes only the top 1,650 never-evicted VRAM experts (~13.2 GiB) from the pinned RAM arena.
+   - Host-side tuning used for the measurements: GPU Persistence Mode enabled and CPU scaling governor / EPP set to `performance`.
    - The evictable VRAM tail (~900 slots) remains backed by pinned RAM and is protected in `arena_victim()`, allowing **zero-NVMe `regrow_cache` (~100 ms)** while promoting **~810 additional hot NVMe experts** into RAM.
 3. **Tier 3 — Dual-NVMe 4 KiB-Aligned Zero-Copy `O_DIRECT` Striping**:
    - Primary Gen4 NVMe blob (`STRATA_BLOB_PRIMARY`, all 15,360 experts) + Mirror Gen3 NVMe blob (`STRATA_BLOB_MIRROR`, coldest 8,046 experts).
@@ -59,7 +61,7 @@ Rather than labeling the entire stack "mathematically lossless", each optimizati
 | --- | --- | --- |
 | **(A) Bitwise-identical I/O, caching & SIMD paths** | `read_part_cap` 4 KiB zero-copy `O_DIRECT`, 3-tier `arena_victim()`, `STRATA_TAP_ASYNC`, Zen 5 AVX-512 `IQ4_NL` Engram dequantization | Byte-for-byte identical raw payload transfer or bit-for-bit identical IEEE-754 `float32` computation. Full-vocabulary `float32` logit dump comparison is provided via `benchmarks/scripts/verify_logits_bit_exact.py`. |
 | **(B) Distributionally lossless speculative verification (exact real arithmetic)** | Gumbel-max + `min(1, p/q)` speculative sampling (`spec_accept_q`), `DraftPolicy` window sizing | Preserves the target model's **exact probability distribution in exact real arithmetic** (no approximation bias in the accepted distribution). Under finite-precision IEEE-754 FP32 on GPU, cuBLAS/MMVQ GEMM reductions across verify batch width `m=1` vs `m=2..6` are non-associative (~`1e-6` logit jitter), which can flip greedy `argmax` on near-tied tokens when comparing a **cold** pre-DSpark-open state vs a **warm** post-probe state. Reproducibility checks therefore record separate `cold` and `warm` single 256-bit SHA-256 digests. |
-| **(C) Active quantized / approximate runtime flags in benchmarked profiles** | `--kv-fp4`, `--o-fp8`, `STRATA_DENSE_REQUANT=q6_K` (held constant across all 3 modes), and `route_bias` (`-fast`: `0.5/0.3`, `default`: `1.0/0.6`) | Deliberate speed/memory tradeoffs: KV/attention/dense quantization flags are fixed identically across `exact`/`fast`/`default` so comparisons isolate routing bias; `route_bias > 0` intentionally biases MoE routing toward resident tiers (measured in Section 4.1 via float64 KL / PPL / Top-1 agreement). |
+| **(C) Active quantized / approximate runtime flags in benchmarked profiles** | `--kv-fp4`, `--o-fp8`, `STRATA_DENSE_REQUANT=q6_K` (held constant across all 3 modes), and `route_bias` (`-fast`: `0.5/0.3`, `default`: `1.0/0.6`) | Deliberate speed/memory tradeoffs: KV/attention/dense quantization flags are fixed identically across `exact`/`fast`/`default` so comparisons isolate routing bias; `route_bias > 0` intentionally biases MoE routing toward resident tiers (measured in Section 5.1 via float64 KL / PPL / Top-1 agreement). |
 
 > **Code-Evaluation OS Sandbox**: All code-generation evaluation scripts (`eval_quality_ab.py`, `eval_frontier_ab.py`, `eval_niche_tail_ab.py`) execute model-generated code through `sandbox_exec.py`, enforcing **fail-closed** isolation via `bubblewrap` (full namespace isolation) or `docker --network=none --read-only`, combined with `PR_SET_NO_NEW_PRIVS` and POSIX `RLIMIT` caps.
 
@@ -67,7 +69,7 @@ Rather than labeling the entire stack "mathematically lossless", each optimizati
 
 ## 4. 7-Commit Patch Series (`patches/`)
 
-All changes are cleanly separated into 7 topic commits based on `Indras-Mirror/Xolotl` `cdb98208d750c1b6edbf99dad71f3ddaad018186` (with vendored `third_party/llama.cpp` pinned at `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`):
+All changes are cleanly separated into 7 topic commits based on `Indras-Mirror/Xolotl` `ae7d6c8555740510bd9658f436b96a2f02291b80` (with vendored `third_party/llama.cpp` pinned at `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`):
 
 | Patch | Area | Key Changes |
 | --- | --- | --- |
@@ -85,6 +87,10 @@ Apply and verify (hardened `apply-patches.sh` checks exact patch count = 7, SHA-
 ./patches/apply-patches.sh /path/to/Xolotl --check --with-llama-cpp
 ./patches/apply-patches.sh /path/to/Xolotl --with-llama-cpp
 ./configs/build-rtx5090.sh /path/to/Xolotl
+
+# To re-export sanitized patches from a rebased/updated Xolotl worktree and update SHA-256 digests:
+./patches/sync-from-worktree.sh --base main --branch opt/rtx5090 --dry-run /path/to/patched-Xolotl
+./patches/sync-from-worktree.sh --base main --branch opt/rtx5090 /path/to/patched-Xolotl
 ```
 
 ---
@@ -206,6 +212,27 @@ On the dedicated 6-prompt refusal suite, both `ISTA Pure` and `ISTA + FP32 --lor
 | **`-fast` (`0.5 / 0.3`)** | 70.65 / 71.51 tok/s | 82.00 / 88.43 tok/s | **84.25 / 88.51 / 108.8 tok/s** | **+23.8%** |
 | **`-exact` (`0.0 / 0.0`)** | 25.65 / 25.93 tok/s | 42.50 / 40.79 tok/s | **45.75 / 45.25 / 52.6 tok/s** | **+74.5%** |
 
+### Sampled `<think>` Decode Progression (`T=1.0, top_p=0.95`, 3 prompts × 512 tok)
+
+| Routing Mode | Opt v2 (med / mean) | Opt v3 (med / mean) | **Opt v4 (med / mean)** | v3 → v4 |
+| --- | ---: | ---: | ---: | ---: |
+| **`-exact` (`0.0 / 0.0`)** | — | 41.70 / 44.20 tok/s | **44.80 / 46.51 tok/s** (max 45.8 tok/s) | **+7.4% / +5.2%** |
+| **`-fast` (`0.5 / 0.3`)** | 79.50 / 83.10 tok/s | 84.00 / 88.27 tok/s | **84.0+ / 88.5+ tok/s** | Maintained |
+| **`default` (`1.0 / 0.6`)** | 85.90 / 87.65 tok/s | 98.20 / 102.32 tok/s | **96.60 / 99.79 tok/s** (max 102.4 tok/s) | Within noise |
+
+### Long-Context KV-Reuse & Agent Multi-Turn Append Progression (`Opt v2/v3`)
+
+| Cached Context | Turn Type | Stock | Opt v1 | **Opt v2/v3** | vs Stock / v1 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| **34.5K reuse** | +1.1K append Prefill | 8.435 s (133.6 tok/s) | 5.067 s (222.0 tok/s) | **3.557 s (316.8 tok/s)** | **2.37× / +42.7%** |
+| **34.5K reuse** | Append + 256 Decode total | 10.590 s | 7.504 s | **5.811 s** (116.3 tok/s) | **−45.1% / −22.6%** |
+| **96.1K reuse** | +1.1K append Prefill | 8.535 s (131.3 tok/s) | 5.301 s (211.1 tok/s) | **3.859 s (290.5 tok/s)** | **2.21× / +37.6%** |
+| **96.1K reuse** | 96K Decode | 92.13 tok/s | 101.56 tok/s | **101.77 tok/s** | **+10.5%** |
+| **96.1K reuse** | Append + 256 Decode total | 11.472 s | 7.938 s | **6.489 s** | **−43.4% / −18.3%** |
+| **96.1K reuse** | Short turn (+104 tok) | — | ~1.9–2.5 s | **1.251 s** (`regrow` 127 ms) | **~−40%** |
+| **96.1K reuse** | Medium turn (+577 tok) | — | ~3.79 s | **2.868 s** (`regrow` 140 ms) | **~−24%** |
+| **96.1K reuse** | Tool turn (+1,482 tok) | — | ~5.65–5.91 s | **3.903 s** (`regrow` 159 ms) | **~−32%** |
+
 ### Dedicated `-exact` (`0.0/0.0`) A/B (`Opt v3` → `Opt v4`)
 
 | Phase | Opt v3 | **Opt v4** | Change |
@@ -223,7 +250,7 @@ On the dedicated 6-prompt refusal suite, both `ISTA Pure` and `ISTA + FP32 --lor
 # 1. Inspect saved benchmark summaries (no live server required)
 python3 benchmarks/scripts/bench_3modes_perf.py --summary benchmarks/results/perf_3modes_identical.json
 
-# 2. Verify patch integrity & apply onto a clean Indras-Mirror/Xolotl checkout (cdb98208)
+# 2. Verify patch integrity & apply onto a clean Indras-Mirror/Xolotl checkout (ae7d6c85)
 ./patches/apply-patches.sh /path/to/Xolotl --check --with-llama-cpp
 ./patches/apply-patches.sh /path/to/Xolotl --with-llama-cpp
 ./configs/build-rtx5090.sh /path/to/Xolotl

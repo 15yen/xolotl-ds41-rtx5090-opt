@@ -1,4 +1,4 @@
-From 8a565d23c0f33930bbd449675e5945ffa75e8700 Mon Sep 17 00:00:00 2001
+From 8870cb9bb69dca5ea08520f81fc37bfa03e73a6a Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Sat, 19 Dec 2026 19:56:52 +0900
 Subject: [PATCH 4/7] opt(prefill): async multi-span dense batching,
@@ -15,7 +15,7 @@ Subject: [PATCH 4/7] opt(prefill): async multi-span dense batching,
  3 files changed, 293 insertions(+), 52 deletions(-)
 
 diff --git a/tools/v41/engine/ds41_dense.cpp b/tools/v41/engine/ds41_dense.cpp
-index 28ed4fec..c648ca0c 100644
+index 28ed4fecc..c648ca0cf 100644
 --- a/tools/v41/engine/ds41_dense.cpp
 +++ b/tools/v41/engine/ds41_dense.cpp
 @@ -124,9 +124,9 @@ struct Allo {
@@ -475,7 +475,7 @@ index 28ed4fec..c648ca0c 100644
      Impl & im = *p_;
      (void) il;
 diff --git a/tools/v41/engine/ds41_dense.hpp b/tools/v41/engine/ds41_dense.hpp
-index b9da7d78..53cdd497 100644
+index b9da7d789..53cdd497c 100644
 --- a/tools/v41/engine/ds41_dense.hpp
 +++ b/tools/v41/engine/ds41_dense.hpp
 @@ -179,6 +179,8 @@ public:
@@ -496,7 +496,7 @@ index b9da7d78..53cdd497 100644
      void prof_report(const char * tag);
      /// STRATA_EMBD_PROF=1: print + reset the embedding row reads since the last report - diagnostic
 diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
-index a3ccfe21..33dae039 100644
+index a3ccfe213..33dae0393 100644
 --- a/tools/v41/engine/ds41_generate.cpp
 +++ b/tools/v41/engine/ds41_generate.cpp
 @@ -2087,15 +2087,9 @@ int main(int argc, char ** argv) {

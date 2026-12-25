@@ -1,4 +1,4 @@
-From 00b796770e6fbeffb88e90421e0e28fe1fd012cb Mon Sep 17 00:00:00 2001
+From 3fbecccd41fbf346076b519f3fc373e708c80734 Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Sat, 19 Dec 2026 19:56:52 +0900
 Subject: [PATCH 3/7] opt(moe): partial VRAM-resident skip and tail protection
@@ -13,7 +13,7 @@ Subject: [PATCH 3/7] opt(moe): partial VRAM-resident skip and tail protection
  1 file changed, 21 insertions(+), 4 deletions(-)
 
 diff --git a/tools/v41/engine/ds41_moe.cpp b/tools/v41/engine/ds41_moe.cpp
-index 47a77bde..581b96ca 100644
+index 47a77bdeb..581b96ca8 100644
 --- a/tools/v41/engine/ds41_moe.cpp
 +++ b/tools/v41/engine/ds41_moe.cpp
 @@ -3560,14 +3560,26 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4

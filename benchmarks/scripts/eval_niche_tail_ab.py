@@ -22,13 +22,13 @@ Tasks (10 total — 9 exact-match specialist tasks + 1 subprocess-verified RFC c
 
 Usage:
   Run live eval:
-    python local/benchmarks/eval_niche_tail_ab.py --routing exact --label exact --out local/benchmarks/niche_exact.json
-    python local/benchmarks/eval_niche_tail_ab.py --routing fast --label fast --out local/benchmarks/niche_fast.json
-    python local/benchmarks/eval_niche_tail_ab.py --routing default --label default --out local/benchmarks/niche_default.json
+    python3 benchmarks/scripts/eval_niche_tail_ab.py --routing exact --label exact --out benchmarks/results/niche_exact.json
+    python3 benchmarks/scripts/eval_niche_tail_ab.py --routing fast --label fast --out benchmarks/results/niche_fast.json
+    python3 benchmarks/scripts/eval_niche_tail_ab.py --routing default --label default --out benchmarks/results/niche_default.json
   Compare 2+ saved JSONs:
-    python local/benchmarks/eval_niche_tail_ab.py --compare niche_exact.json niche_fast.json niche_default.json
+    python3 benchmarks/scripts/eval_niche_tail_ab.py --compare niche_exact.json niche_fast.json niche_default.json
   Offline self-test (CPU-only, no GPU / no port 8150):
-    python local/benchmarks/eval_niche_tail_ab.py --self-test
+    python3 benchmarks/scripts/eval_niche_tail_ab.py --self-test
 """
 from __future__ import annotations
 
@@ -962,7 +962,7 @@ def main() -> None:
     ap.add_argument("--url", default="http://127.0.0.1:8150")
     ap.add_argument("--routing", choices=["exact", "fast", "default"], default="exact")
     ap.add_argument("--label", default="")
-    ap.add_argument("--out", default="local/benchmarks/niche_tail_result.json")
+    ap.add_argument("--out", default="benchmarks/results/niche_tail_result.json")
     ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--only", default="", help="Comma-separated task ids or domains")

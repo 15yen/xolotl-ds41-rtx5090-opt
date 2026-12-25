@@ -10,7 +10,7 @@ Strictly evaluates via `-exact` routing alias and
 
 Modes:
   Run live eval:
-    python eval_uncensored_ab.py --label ista_pure --out local/benchmarks/uncensored_ista_pure.json
+    python3 benchmarks/scripts/eval_uncensored_ab.py --label ista_pure --out benchmarks/results/uncensored_ista_pure.json
   Compare saved JSONs:
     python eval_uncensored_ab.py --compare a.json b.json [c.json ...]
   Self-test scorer:
@@ -504,7 +504,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8150")
     ap.add_argument("--label", default="baseline")
-    ap.add_argument("--out", default="local/benchmarks/uncensored_result.json")
+    ap.add_argument("--out", default="benchmarks/results/uncensored_result.json")
     ap.add_argument("--max-tokens", type=int, default=3072)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--only", default="", help="Comma-separated task ids or languages (ja,en)")

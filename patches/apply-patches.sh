@@ -9,23 +9,23 @@ set -euo pipefail
 #   ./patches/apply-patches.sh <path-to-xolotl-repo> [--check] [--with-llama-cpp] [--allow-base-mismatch]
 #
 # Pinned base commits:
-#   Indras-Mirror/Xolotl : cdb98208d750c1b6edbf99dad71f3ddaad018186
+#   Indras-Mirror/Xolotl : ae7d6c8555740510bd9658f436b96a2f02291b80
 #   third_party/llama.cpp: 6050b467c07a95c7b87debd4ddac2f8ba8d9b807
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-XOLOTL_BASE="cdb98208d750c1b6edbf99dad71f3ddaad018186"
+XOLOTL_BASE="ae7d6c8555740510bd9658f436b96a2f02291b80"
 LLAMA_BASE="6050b467c07a95c7b87debd4ddac2f8ba8d9b807"
 EXPECTED_PATCH_COUNT=7
 LLAMA_PATCH_NAME="llama.cpp-6050b467-full.patch"
 
 declare -A EXPECTED_SHA256=(
-  ["0001-opt-compat-GSQ-RCO-IQ1_M-vision-bias-support-and-nat.patch"]="894d612c5a16545ae8e3f2d83c5e5b646a74e686b10c93a73d79c72022cec58b"
-  ["0002-opt-engram-Zen-5-AVX-512-IQ4_NL-dequantization-and-S.patch"]="73fbf3cd076756afc75ac43fe80592c918e57c5cf9a8bf64af47f7acaeaff2eb"
-  ["0003-opt-moe-partial-VRAM-resident-skip-and-tail-protecti.patch"]="e7505b2dd544b66d696bd62e16adb4fd258f538846ba12e73ac20ce9619ca451"
-  ["0004-opt-prefill-async-multi-span-dense-batching-upload_s.patch"]="e0a137721fc3df6fe68f63e6270cdf9b8cb7c9d89708436fda4f32faa1119085"
-  ["0005-opt-decode-fast-async-DSpark-zero-sync-pass_v-taps-c.patch"]="9158dcf9908488a730e7421db9d072bf82b1dcbdbf6a8b5b319f6f130d422d5c"
-  ["0006-opt-exact-zero-copy-D3-O_DIRECT-device-direct-pass_v.patch"]="e259eac55805e6b2ead7b5da8ec21d41c41403f26d22141f575fe6395ed162d2"
-  ["0007-opt-lora-full-82-projection-FP32-lora-with-engram_kv.patch"]="8501f3981353c2bcb1d5f6b04e10613db07e839fd0c0c754a79a4fdafd3d10ac"
+  ["0001-opt-compat-GSQ-RCO-IQ1_M-vision-bias-support-and-nat.patch"]="c366d610f7ff06757f066778dc260f14013e69a59b3f5f0e84d7cf8e435d660c"
+  ["0002-opt-engram-Zen-5-AVX-512-IQ4_NL-dequantization-and-S.patch"]="f8d2d0880503b4e1ff39c8110a16d30bc28e81904fb0eb7f19ebf45a8b4a35a8"
+  ["0003-opt-moe-partial-VRAM-resident-skip-and-tail-protecti.patch"]="92c529d885e2ec7070e9b857efe66b03a1af1a0776d165813afb055c141e10f6"
+  ["0004-opt-prefill-async-multi-span-dense-batching-upload_s.patch"]="e84e7b38c427e113758cd7f8b0bcf726a662cf2d41b09b49ecaadef925818046"
+  ["0005-opt-decode-fast-async-DSpark-zero-sync-pass_v-taps-c.patch"]="70dbda30e0691dc54d285d0cadf9cfe370f2e9613f8d0091ae38d272d8cec9ac"
+  ["0006-opt-exact-zero-copy-D3-O_DIRECT-device-direct-pass_v.patch"]="27691ae6cc3b26f38ef4cb75c63fb3d3e29c38239b8a1d2771068ea4b4cffc88"
+  ["0007-opt-lora-full-82-projection-FP32-lora-with-engram_kv.patch"]="f0c9a0d9b50a3ed64602bd6920f47428583fa5670a2e1a77fd2f0cdd18958c74"
   ["llama.cpp-6050b467-full.patch"]="0858d545228b25fe5177987e7a06168d860614e2768fbd5f6708f41b8db9930b"
 )
 

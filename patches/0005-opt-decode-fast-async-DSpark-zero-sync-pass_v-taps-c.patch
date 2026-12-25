@@ -1,4 +1,4 @@
-From 9b6dc0227929b1f43af9a99b64961198e0771599 Mon Sep 17 00:00:00 2001
+From 674ee17799dbaef2ea520c3de6e4abb0df6cfeee Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Sat, 19 Dec 2026 19:56:52 +0900
 Subject: [PATCH 5/7] opt(decode): fast async DSpark, zero-sync pass_v taps,
@@ -18,7 +18,7 @@ Subject: [PATCH 5/7] opt(decode): fast async DSpark, zero-sync pass_v taps,
  5 files changed, 283 insertions(+), 17 deletions(-)
 
 diff --git a/tools/v41/engine/ds41_dense.cpp b/tools/v41/engine/ds41_dense.cpp
-index c648ca0c..15e0550c 100644
+index c648ca0cf..15e0550c1 100644
 --- a/tools/v41/engine/ds41_dense.cpp
 +++ b/tools/v41/engine/ds41_dense.cpp
 @@ -373,6 +373,10 @@ struct Ds41Dense::Impl {
@@ -208,7 +208,7 @@ index c648ca0c..15e0550c 100644
      Impl & im = *p_;
      x.resize((size_t) (im.D * im.HC * im.n));
 diff --git a/tools/v41/engine/ds41_dense.hpp b/tools/v41/engine/ds41_dense.hpp
-index 53cdd497..1ecfd64e 100644
+index 53cdd497c..1ecfd64ec 100644
 --- a/tools/v41/engine/ds41_dense.hpp
 +++ b/tools/v41/engine/ds41_dense.hpp
 @@ -357,6 +357,11 @@ public:
@@ -224,7 +224,7 @@ index 53cdd497..1ecfd64e 100644
      /// after finish_span (the serve DSpark seed reads its main_hidden there instead of re-running the tail as passes).
      bool read_state_cols(int c0, int n, std::vector<float> & x);
 diff --git a/tools/v41/engine/ds41_dspark.cpp b/tools/v41/engine/ds41_dspark.cpp
-index 73f5f632..de910887 100644
+index 73f5f632e..de9108878 100644
 --- a/tools/v41/engine/ds41_dspark.cpp
 +++ b/tools/v41/engine/ds41_dspark.cpp
 @@ -8,6 +8,8 @@
@@ -448,7 +448,7 @@ index 73f5f632..de910887 100644
      // kept the addresses of its FIRST allocation, which a later, bigger graph's reserve frees (the buffer is
      // reallocated) - --serve crashed (CUDA invalid argument in a cpy) when a 16-row seeding graph ran again after the
 diff --git a/tools/v41/engine/ds41_dspark.hpp b/tools/v41/engine/ds41_dspark.hpp
-index 8914cfc6..e9bc003c 100644
+index 8914cfc66..e9bc003c0 100644
 --- a/tools/v41/engine/ds41_dspark.hpp
 +++ b/tools/v41/engine/ds41_dspark.hpp
 @@ -33,6 +33,8 @@ struct Ds41DSparkConfig {
@@ -461,7 +461,7 @@ index 8914cfc6..e9bc003c 100644
      bool restore_device = false;   ///< put the caller's current device back after a step (the drafter on its own card)
  };
 diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
-index 33dae039..1c58e7b2 100644
+index 33dae0393..1c58e7b20 100644
 --- a/tools/v41/engine/ds41_generate.cpp
 +++ b/tools/v41/engine/ds41_generate.cpp
 @@ -1376,6 +1376,7 @@ int main(int argc, char ** argv) {

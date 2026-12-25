@@ -1,4 +1,4 @@
-From c7f9811f2dfa5fe31afaa0adcdc9b44467a0e56c Mon Sep 17 00:00:00 2001
+From 6aa1f3df9c598f0df24f794d51136501cda6a26b Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Sat, 19 Dec 2026 19:56:52 +0900
 Subject: [PATCH 1/7] opt(compat): GSQ-RCO IQ1_M/vision-bias support and native
@@ -17,7 +17,7 @@ Subject: [PATCH 1/7] opt(compat): GSQ-RCO IQ1_M/vision-bias support and native
  6 files changed, 149 insertions(+), 19 deletions(-)
 
 diff --git a/src/prefill/moe_mmq.cu b/src/prefill/moe_mmq.cu
-index aee90214..6d0af60b 100644
+index aee90214f..6d0af60b7 100644
 --- a/src/prefill/moe_mmq.cu
 +++ b/src/prefill/moe_mmq.cu
 @@ -479,6 +479,15 @@ void scale_down_rows(float* d, int64_t ld, const int32_t* bounds, int n, const f
@@ -55,7 +55,7 @@ index aee90214..6d0af60b 100644
      ck(cudaGetLastError(), "quantize_scatter");
  }
 diff --git a/tools/v41/engine/ds41_dense.cpp b/tools/v41/engine/ds41_dense.cpp
-index 1f62786c..28ed4fec 100644
+index 1f62786c6..28ed4fecc 100644
 --- a/tools/v41/engine/ds41_dense.cpp
 +++ b/tools/v41/engine/ds41_dense.cpp
 @@ -931,6 +931,45 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
@@ -105,7 +105,7 @@ index 1f62786c..28ed4fec 100644
      const TensorInfo * te = model.find("token_embd.weight", &si);
      if (!strata::v41::ds41_embd_type_ok((int) te->type)) { err = "token_embd type has no row reader"; return false; }
 diff --git a/tools/v41/engine/ds41_engram.cpp b/tools/v41/engine/ds41_engram.cpp
-index ca6419f1..d1fdf1f9 100644
+index ca6419f1e..d1fdf1f99 100644
 --- a/tools/v41/engine/ds41_engram.cpp
 +++ b/tools/v41/engine/ds41_engram.cpp
 @@ -607,25 +607,40 @@ bool Ds41Engram::open(const Ds41Geometry & g, const std::vector<std::string> & d
@@ -160,7 +160,7 @@ index ca6419f1..d1fdf1f9 100644
          Table t;
          for (int k = 0; k < 2; ++k) {
 diff --git a/tools/v41/engine/test_ds41_ple.cpp b/tools/v41/engine/test_ds41_ple.cpp
-index 875adecc..4340dcd5 100644
+index 875adecc3..4340dcd59 100644
 --- a/tools/v41/engine/test_ds41_ple.cpp
 +++ b/tools/v41/engine/test_ds41_ple.cpp
 @@ -139,16 +139,50 @@ int main(){try{
@@ -227,7 +227,7 @@ index 875adecc..4340dcd5 100644
 +    std::cout<<"PLE geometry, combined Q5_K/Q6_K/MXFP8, single and split IQ4_NL, cache/async and malformed-input gates passed\n";return 0;
  }catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}}
 diff --git a/tools/v41/engine/v41_engine.cmake b/tools/v41/engine/v41_engine.cmake
-index 8c7fe6f0..ce7963a6 100644
+index 8c7fe6f04..ce7963a6e 100644
 --- a/tools/v41/engine/v41_engine.cmake
 +++ b/tools/v41/engine/v41_engine.cmake
 @@ -39,6 +39,9 @@ if(TARGET ggml-cpu)
@@ -281,7 +281,7 @@ index 8c7fe6f0..ce7963a6 100644
      target_link_libraries(ds41_generate PRIVATE ds41_dense ds41_moe_cpu)
      add_executable(test_ds41_batch ${_v41_dir}/test_ds41_batch.cpp)
 diff --git a/tools/v41/serve/serve_ds41.py b/tools/v41/serve/serve_ds41.py
-index 744eaa59..99c77b72 100644
+index 744eaa594..99c77b72e 100644
 --- a/tools/v41/serve/serve_ds41.py
 +++ b/tools/v41/serve/serve_ds41.py
 @@ -18,8 +18,10 @@ swaps in V4.1's pieces (same shape as ~/AI/Strata-GLM/tools/glm/serve/serve_glm.

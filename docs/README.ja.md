@@ -2,13 +2,13 @@
 
 > English README: [../README.md](../README.md)
 
-このリポジトリは、上流 [`Indras-Mirror/Xolotl`](https://github.com/Indras-Mirror/Xolotl)（ベースコミット `cdb98208d750c1b6edbf99dad71f3ddaad018186`、`third_party/llama.cpp` `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`）上で **`DeepSeek-V4.1-Flash-1214` (763B MoE)** を **RTX 5090 (32 GB GDDR7) + Ryzen 7 9700X (8C/16T Zen 5 AVX-512) + 96 GB DDR5 物理メモリ（Linux MemTotal 93.1 GiB / systemd cgroup 上限 `MemoryMax=89G` [89 GiB]・`MemorySwapMax=0` / Pinned MoE Arena 72.5 GiB Vision・73.5 GiB Text）+ デュアル NVMe** で高速・高精度に動作させるための最適化パッチ群・同梱成果物・設定テンプレート・実測ベンチマーク＆品質分析データ集です。
+このリポジトリは、上流 [`Indras-Mirror/Xolotl`](https://github.com/Indras-Mirror/Xolotl)（ベースコミット `ae7d6c8555740510bd9658f436b96a2f02291b80`、`third_party/llama.cpp` `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`）上で **`DeepSeek-V4.1-Flash-1214` (763B MoE)** を **RTX 5090 (32 GB GDDR7) + Ryzen 7 9700X (8C/16T Zen 5 AVX-512) + 96 GB DDR5 物理メモリ（Linux MemTotal 93.1 GiB / systemd cgroup 上限 `MemoryMax=89G` [89 GiB]・`MemorySwapMax=0` / Pinned MoE Arena 72.5 GiB Vision・73.5 GiB Text）+ デュアル NVMe** で高速・高精度に動作させるための最適化パッチ群・同梱成果物・設定テンプレート・実測ベンチマーク＆品質分析データ集です。
 
 ---
 
 ## ディレクトリ構成
 
-- `patches/`: 機能別の7コミットパッチ（`0001..0007-*.patch`）、ベンダー `llama.cpp` パッチ、堅牢化済み `apply-patches.sh`（SHA-256 検証・ベースコミット厳格一致・一時 worktree 事前ドライラン・失敗時自動ロールバック）
+- `patches/`: 機能別の7コミットパッチ（`0001..0007-*.patch`）、ベンダー `llama.cpp` パッチ、堅牢化済み `apply-patches.sh`（SHA-256 検証・ベースコミット厳格一致・一時 worktree 事前ドライラン・失敗時自動ロールバック）、ワークツリーからのサニタイズ付き再出力・SHA-256 更新スクリプト `sync-from-worktree.sh`
 - `artifacts/`: 第三者再現用の小型非重み成果物（`rank-ista-1214-opt.bin`, `dspark-1214-opt-counts.txt`）と形式・SHA-256・再生成手順 [../artifacts/README.md](../artifacts/README.md)
 - `configs/`: `build-rtx5090.sh`、`prepare-artifacts-and-blobs.sh`（Primary/Mirror Blob 構築＆`--check-mirror` 検証、`--regenerate-rank` 対応）、`engine.sh.example`、Vision / Vision+LoRA プロファイル例
 - `benchmarks/scripts/`: 速度・PPL/KL・品質評価スクリプト一式（`sandbox_exec.py` による Fail-Closed OS サンドボックス実行、`verify_logits_bit_exact.py`）、`ppl_corpus/eval_mixed.txt`・同梱 `eval_mixed.i32`・決定論的トークナイズ検証 `tokenize_ppl_corpus.py`
@@ -32,7 +32,9 @@
 
 1. **`0001-opt-compat-*.patch`**: GSQ-RCO `IQ1_M` / `STRATA_V41_VISION_BIAS` 互換修正＋`-march=native -mtune=native` 有効化。
 2. **`0002-opt-engram-*.patch`**: Zen 5 AVX-512 + F16C による `IQ4_NL` Engram 逆量子化の bit-exact ベクトル化＋`STRATA_ENGRAM_THREADS`。
-3. **`0003-opt-moe-*.patch`**: `STRATA_ARENA_SKIP_HEAD` による VRAM 常駐エキスパート上位1,650個のみの部分スキップと退避末尾保護（非重複 **10,739** 個をメモリ常駐）。
+3. **`0003-opt-moe-*.patch`**: `STRATA_ARENA_SKIP_HEAD` による VRAM 常駐エキスパート上位1,650個のみの部分スキップと退避末尾保護（Opt v2 の `1300` [10,083個] から Opt v4 で `1650` [非重複 **10,739個**] へ拡大）。
+   - Vision 有効プロファイルは `--arena-gib 72.5`、テキスト専用プロファイル（`--vision` なし）は `--arena-gib 73.5` が目安。
+   - 計測環境のホスト設定: GPU Persistence Mode 有効化、CPU スケーリングガバナ / EPP を `performance` に設定。
 4. **`0004-opt-prefill-*.patch`（Opt v2）**: `STRATA_ASYNC_SPANS=1`、`upload_span` メモ化、真の Pinned Readback、`STRATA_FINISH_CHUNK=4096`、Vision 対応 `STRATA_DS41_ENGRAM_AHEAD=1`。
 5. **`0005-opt-decode-*.patch`（Opt v3）**: 非同期高速 `DSpark`（`STRATA_DSPARK_FAST=1`、実数演算下で分布保存の Gumbel-max `STRATA_DSPARK_SAMPLE=1`、非対称 keep `80,56,44` の実測カバレッジ **98.22% / 99.34% / 100.00%**）、ルーティング別 `DraftPolicy` 分離、`STRATA_TAP_ASYNC=1`、`STRATA_PASSV_FPRED=1`、`STRATA_HEAD_CACHE=1`。
 6. **`0006-opt-exact-*.patch`（Opt v4）**: `gpu_run_n_ex` / `gpu_run` の真のゼロコピー 4 KiB アライン `O_DIRECT`（`read_part_cap`）、`pass_v` デバイス直結 `STRATA_X_DEV=1`（層あたり往復 PCIe 80 回/pass 削減）、3階層 `arena_victim()` 退避末尾＋`im.pf_e` 保護、`DraftPolicy` 部分加法性ガード＋`stale()` 再プローブ。
@@ -55,6 +57,25 @@
 | **2,557 tok 決定論チェック（SHA-256）** | `f3707f1749642bd0` | **`f3707f1749642bd0`** | **同一状態下で Bit-Exact** |
 
 ¹ *3モード同条件計測（`perf_3modes_identical.json`、6試行×256 tok）の値。別計測の Stock→Opt v4 A/B（3プロンプト×2巡）では `-fast: 88.51 / default: 99.29 tok/s` 平均。*
+
+### 1b. 長文 KV 再利用・マルチターン追記（`Opt v2/v3`）＆ Sampled `<think>` Decode（`Opt v3` → `Opt v4`）
+
+| 既存コンテキスト | 項目 | Stock | Opt v1 | **Opt v2/v3** | Stock 比 / v1 比 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| **34.5K 再利用** | +1.1K 追記 Prefill | 8.435 s (133.6 tok/s) | 5.067 s (222.0 tok/s) | **3.557 s (316.8 tok/s)** | **2.37× / +42.7%** |
+| **34.5K 再利用** | 追記＋256生成 総時間 | 10.590 s | 7.504 s | **5.811 s**（Decode 116.3 tok/s） | **−45.1% / −22.6%** |
+| **96.1K 再利用** | +1.1K 追記 Prefill | 8.535 s (131.3 tok/s) | 5.301 s (211.1 tok/s) | **3.859 s (290.5 tok/s)** | **2.21× / +37.6%** |
+| **96.1K 再利用** | 96K 長文 Decode | 92.13 tok/s | 101.56 tok/s | **101.77 tok/s** | **+10.5%** |
+| **96.1K 再利用** | 追記＋256生成 総時間 | 11.472 s | 7.938 s | **6.489 s** | **−43.4% / −18.3%** |
+| **96.1K 再利用** | 短文追記 (+104 tok) | — | ~1.9〜2.5 s | **1.251 s**（`regrow` 127 ms） | **約 −40%** |
+| **96.1K 再利用** | 中文追記 (+577 tok) | — | ~3.79 s | **2.868 s**（`regrow` 140 ms） | **約 −24%** |
+| **96.1K 再利用** | ツール追記 (+1,482 tok) | — | ~5.65〜5.91 s | **3.903 s**（`regrow` 159 ms） | **約 −32%** |
+
+| Sampled `<think>` (`T=1.0, top_p=0.95`, 3プロンプト×512 tok) | Opt v2（中央値 / 平均） | Opt v3（中央値 / 平均） | **Opt v4（中央値 / 平均）** | v3 → v4 |
+| --- | ---: | ---: | ---: | ---: |
+| **`-exact` (`0.0 / 0.0`)** | — | 41.70 / 44.20 tok/s | **44.80 / 46.51 tok/s**（最大 45.8 tok/s） | **+7.4% / +5.2%** |
+| **`-fast` (`0.5 / 0.3`)** | 79.50 / 83.10 tok/s | 84.00 / 88.27 tok/s | **84.0+ / 88.5+ tok/s** | 維持 |
+| **`default` (`1.0 / 0.6`)** | 85.90 / 87.65 tok/s | 98.20 / 102.32 tok/s | **96.60 / 99.79 tok/s**（最大 102.4 tok/s） | 誤差範囲内 |
 
 ### 2. ルーティング3モード同条件比較（`ISTA-DASLab` + FP32 `--lora 1.0`）
 
@@ -98,11 +119,15 @@
 # 保存済みベンチマーク JSON からの表再表示
 python3 benchmarks/scripts/bench_3modes_perf.py --summary benchmarks/results/perf_3modes_identical.json
 
-# 上流 Indras-Mirror/Xolotl (cdb98208) へのパッチ整合検証＆適用・ビルド
+# 上流 Indras-Mirror/Xolotl (ae7d6c85) へのパッチ整合検証＆適用・ビルド
 # （デフォルトでベースコミット厳格一致を要求。別ベース検証時のみ --allow-base-mismatch）
 ./patches/apply-patches.sh <XOLOTL_DIR> --check --with-llama-cpp
 ./patches/apply-patches.sh <XOLOTL_DIR> --with-llama-cpp
 ./configs/build-rtx5090.sh <XOLOTL_DIR>
+
+# パッチ適用済みワークツリーから patches/ への再エクスポート & apply-patches.sh のベース/SHA-256 自動更新
+./patches/sync-from-worktree.sh --base main --branch opt/rtx5090 --dry-run <PATCHED_XOLOTL_DIR>
+./patches/sync-from-worktree.sh --base main --branch opt/rtx5090 <PATCHED_XOLOTL_DIR>
 
 # 同梱 PPL/KL コーパス (eval_mixed.i32) の決定論的再現検証
 python3 benchmarks/scripts/tokenize_ppl_corpus.py \

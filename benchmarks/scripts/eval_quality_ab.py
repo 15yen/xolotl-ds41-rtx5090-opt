@@ -1382,7 +1382,7 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:8150")
     ap.add_argument("--routing", choices=["exact", "fast", "default"], default="exact")
     ap.add_argument("--label", default="baseline")
-    ap.add_argument("--out", default="local/benchmarks/quality_result.json")
+    ap.add_argument("--out", default="benchmarks/results/quality_result.json")
     ap.add_argument("--max-tokens", type=int, default=6144)
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--only", default="", help="Comma-separated category (A,B,C1,C2) or task id filter")

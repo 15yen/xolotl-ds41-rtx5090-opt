@@ -1,4 +1,4 @@
-From fa29639daf3ae745b428e9f22a9b981c78ab0f84 Mon Sep 17 00:00:00 2001
+From cb628acf77a9b1a4cc693d1c470628bc205e8cbe Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Thu, 24 Dec 2026 11:30:39 +0900
 Subject: [PATCH 7/7] opt(lora): full 82-projection FP32 --lora with engram_kv,
@@ -10,7 +10,7 @@ Subject: [PATCH 7/7] opt(lora): full 82-projection FP32 --lora with engram_kv,
  2 files changed, 49 insertions(+), 19 deletions(-)
 
 diff --git a/tools/v41/engine/ds41_dense.cpp b/tools/v41/engine/ds41_dense.cpp
-index ae4cce23..c7f4e4fc 100644
+index ae4cce239..c7f4e4fc2 100644
 --- a/tools/v41/engine/ds41_dense.cpp
 +++ b/tools/v41/engine/ds41_dense.cpp
 @@ -523,7 +523,8 @@ struct Ds41Dense::Impl {
@@ -180,7 +180,7 @@ index ae4cce23..c7f4e4fc 100644
          ggml_context * gc = ggml_init(p);
          ggml_cgraph * gf = build_attn(im, gc, (int) l, n, 0);
 diff --git a/tools/v41/engine/ds41_geometry.hpp b/tools/v41/engine/ds41_geometry.hpp
-index 17a4d48b..330ba3a8 100644
+index 17a4d48b8..330ba3a89 100644
 --- a/tools/v41/engine/ds41_geometry.hpp
 +++ b/tools/v41/engine/ds41_geometry.hpp
 @@ -709,7 +709,10 @@ inline std::string ds41_check_tensors(const GgufModel & m, Ds41Geometry & G, con

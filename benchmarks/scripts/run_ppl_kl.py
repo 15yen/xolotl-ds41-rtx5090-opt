@@ -418,8 +418,8 @@ def main() -> None:
 
     p_cmd = sub.add_parser("print-cmds", help="Print offline ds41_generate commands for next maintenance window")
     p_cmd.add_argument("--model", default="<MODEL.gguf>")
-    p_cmd.add_argument("--ids", default="local/benchmarks/ppl_corpus/eval_mixed.i32")
-    p_cmd.add_argument("--out-prefix", default="local/benchmarks/ppl_corpus/run")
+    p_cmd.add_argument("--ids", default="benchmarks/scripts/ppl_corpus/eval_mixed.i32")
+    p_cmd.add_argument("--out-prefix", default="benchmarks/results/ppl_corpus_run")
     p_cmd.add_argument("--bin", default="./build-cuda/ds41_generate")
 
     sub.add_parser("self-test", help="Run offline unit tests on synthetic logits")
@@ -460,7 +460,7 @@ def main() -> None:
             f"  --dump-logits {args.out_prefix}.logits --route-bias 0 --route-bias-file 0 --no-enc-skip \\\n"
             f"  | tee {args.out_prefix}.ppl.log\n\n"
             f"# Then compare two dumps:\n"
-            f"python local/benchmarks/run_ppl_kl.py compare ref.logits cand.logits --tokens {args.ids}"
+            f"python3 benchmarks/scripts/run_ppl_kl.py compare ref.logits cand.logits --tokens {args.ids}"
         )
     else:
         ap.print_help()
