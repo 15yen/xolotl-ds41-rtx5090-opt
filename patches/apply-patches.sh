@@ -2,15 +2,22 @@
 set -euo pipefail
 
 # Apply the 7-commit RTX 5090 optimization series (and optional vendored llama.cpp patch)
-# onto an upstream Indras-Mirror/Xolotl checkout with strict integrity checks,
-# atomic pre-flight dry-run validation, and automatic rollback on failure.
+# onto an Indras-Mirror/Xolotl checkout with strict integrity checks,
+# atomic pre-flight 3-way dry-run validation, and automatic rollback on failure.
 #
 # Usage:
-#   ./patches/apply-patches.sh <path-to-xolotl-repo> [--check] [--with-llama-cpp] [--allow-base-mismatch]
+#   ./patches/apply-patches.sh [options] <path-to-xolotl-repo>
+#   ./patches/apply-patches.sh --print-tested-base
 #
-# Pinned base commits:
-#   Indras-Mirror/Xolotl : ae7d6c8555740510bd9658f436b96a2f02291b80
-#   third_party/llama.cpp: 6050b467c07a95c7b87debd4ddac2f8ba8d9b807
+# Options:
+#   --check                     Verify patch checksums and dry-run in a temporary detached worktree only
+#   --with-llama-cpp            Also verify/apply the vendored third_party/llama.cpp cumulative patch
+#   --strict-base               Require Xolotl HEAD == XOLOTL_BASE
+#   --allow-base-mismatch       Backward-compatibility flag for Xolotl base only (3-way dry-run is now the default)
+#   --allow-llama-base-mismatch Allow third_party/llama.cpp HEAD != LLAMA_BASE (strict pin is enforced by default)
+#   --checkout-tested-base      Check out XOLOTL_BASE before applying (with --check, dry-run against it without moving HEAD)
+#   --print-tested-base         Print XOLOTL_BASE and exit 0
+#   -h, --help                  Show this help
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 XOLOTL_BASE="ae7d6c8555740510bd9658f436b96a2f02291b80"
@@ -40,35 +47,56 @@ PATCH_NAMES=(
 )
 
 usage() {
-  echo "Usage: $0 <path-to-xolotl-repo> [--check] [--with-llama-cpp] [--allow-base-mismatch]"
+  sed -n '4,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
-TARGET="${1:-}"
-if [[ -z "$TARGET" || "$TARGET" == "-h" || "$TARGET" == "--help" ]]; then
-  usage
-  exit 1
-fi
-shift
-
+TARGET=""
 CHECK_ONLY=0
 WITH_LLAMA=0
-ALLOW_BASE_MISMATCH=0
-for arg in "$@"; do
-  case "$arg" in
-    --check) CHECK_ONLY=1 ;;
-    --with-llama-cpp) WITH_LLAMA=1 ;;
-    --allow-base-mismatch) ALLOW_BASE_MISMATCH=1 ;;
+STRICT_BASE=0
+ALLOW_LLAMA_BASE_MISMATCH=0
+CHECKOUT_TESTED_BASE=0
+PRINT_TESTED_BASE=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) CHECK_ONLY=1; shift ;;
+    --with-llama-cpp) WITH_LLAMA=1; shift ;;
+    --strict-base) STRICT_BASE=1; shift ;;
+    --allow-base-mismatch) STRICT_BASE=0; shift ;;
+    --allow-llama-base-mismatch) ALLOW_LLAMA_BASE_MISMATCH=1; shift ;;
+    --checkout-tested-base) CHECKOUT_TESTED_BASE=1; shift ;;
+    --print-tested-base) PRINT_TESTED_BASE=1; shift ;;
     -h|--help)
       usage
       exit 0
       ;;
-    *)
-      echo "Error: unknown option: $arg" >&2
+    -*)
+      echo "Error: unknown option: $1" >&2
       usage >&2
       exit 1
       ;;
+    *)
+      if [[ -n "$TARGET" ]]; then
+        echo "Error: unexpected extra argument: $1" >&2
+        usage >&2
+        exit 1
+      fi
+      TARGET="$1"
+      shift
+      ;;
   esac
 done
+
+if [[ "$PRINT_TESTED_BASE" -eq 1 ]]; then
+  echo "$XOLOTL_BASE"
+  exit 0
+fi
+
+if [[ -z "$TARGET" ]]; then
+  usage >&2
+  exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # 1. Verify patch set completeness (exact count == 7) & SHA-256 checksums
@@ -127,14 +155,33 @@ fi
 TARGET="$(cd "$TARGET" && pwd)"
 
 ORIG_XOLOTL_HEAD="$(git -C "$TARGET" rev-parse HEAD)"
-if [[ "$ORIG_XOLOTL_HEAD" != "$XOLOTL_BASE" ]]; then
-  if [[ "$ALLOW_BASE_MISMATCH" -eq 1 ]]; then
-    echo "Warning: target Xolotl HEAD is $ORIG_XOLOTL_HEAD (expected base $XOLOTL_BASE); continuing due to --allow-base-mismatch." >&2
-  else
-    echo "Error: target Xolotl HEAD is $ORIG_XOLOTL_HEAD (expected pinned base $XOLOTL_BASE)." >&2
-    echo "       Checkout $XOLOTL_BASE or pass --allow-base-mismatch to override." >&2
+ORIG_XOLOTL_REF="$(git -C "$TARGET" symbolic-ref -q --short HEAD || true)"
+HEAD_SHORT="${ORIG_XOLOTL_HEAD:0:8}"
+BASE_SHORT="${XOLOTL_BASE:0:8}"
+
+# Require clean working trees before checking out tested base, dry-run, or apply
+XOLOTL_DIRTY="$(git -C "$TARGET" status --porcelain)"
+if [[ -n "$XOLOTL_DIRTY" ]]; then
+  echo "Error: Xolotl working tree '$TARGET' is not clean. Commit or stash changes first." >&2
+  echo "$XOLOTL_DIRTY" >&2
+  exit 1
+fi
+
+DRY_RUN_BASE="$ORIG_XOLOTL_HEAD"
+if [[ "$CHECKOUT_TESTED_BASE" -eq 1 ]]; then
+  if ! git -C "$TARGET" cat-file -e "${XOLOTL_BASE}^{commit}" 2>/dev/null; then
+    echo "Error: verified base commit $XOLOTL_BASE is not present in '$TARGET'." >&2
+    echo "       Run 'git -C \"$TARGET\" fetch origin' and retry." >&2
     exit 1
   fi
+  DRY_RUN_BASE="$XOLOTL_BASE"
+elif [[ "$ORIG_XOLOTL_HEAD" != "$XOLOTL_BASE" ]]; then
+  if [[ "$STRICT_BASE" -eq 1 ]]; then
+    echo "Error: target Xolotl HEAD is $ORIG_XOLOTL_HEAD (expected verified base $XOLOTL_BASE)." >&2
+    echo "       Re-run with --checkout-tested-base or drop --strict-base to attempt a 3-way apply." >&2
+    exit 1
+  fi
+  echo "[INFO] Target HEAD ($HEAD_SHORT) differs from verified base ($BASE_SHORT); testing 3-way application..."
 fi
 
 LLAMA_DIR="$TARGET/third_party/llama.cpp"
@@ -146,27 +193,15 @@ if [[ "$WITH_LLAMA" -eq 1 ]]; then
   fi
   ORIG_LLAMA_HEAD="$(git -C "$LLAMA_DIR" rev-parse HEAD)"
   if [[ "$ORIG_LLAMA_HEAD" != "$LLAMA_BASE" ]]; then
-    if [[ "$ALLOW_BASE_MISMATCH" -eq 1 ]]; then
-      echo "Warning: third_party/llama.cpp HEAD is $ORIG_LLAMA_HEAD (expected base $LLAMA_BASE); continuing due to --allow-base-mismatch." >&2
+    if [[ "$ALLOW_LLAMA_BASE_MISMATCH" -eq 1 ]]; then
+      echo "Warning: third_party/llama.cpp HEAD is $ORIG_LLAMA_HEAD (pinned base: $LLAMA_BASE); continuing due to --allow-llama-base-mismatch." >&2
     else
       echo "Error: third_party/llama.cpp HEAD is $ORIG_LLAMA_HEAD (expected pinned base $LLAMA_BASE)." >&2
-      echo "       Checkout $LLAMA_BASE or pass --allow-base-mismatch to override." >&2
+      echo "       Run: git -C \"$LLAMA_DIR\" checkout $LLAMA_BASE" >&2
+      echo "       Or pass --allow-llama-base-mismatch to override intentionally." >&2
       exit 1
     fi
   fi
-fi
-
-# ---------------------------------------------------------------------------
-# 3. Require clean working trees before dry-run or apply
-# ---------------------------------------------------------------------------
-XOLOTL_DIRTY="$(git -C "$TARGET" status --porcelain)"
-if [[ -n "$XOLOTL_DIRTY" ]]; then
-  echo "Error: Xolotl working tree '$TARGET' is not clean. Commit or stash changes first." >&2
-  echo "$XOLOTL_DIRTY" >&2
-  exit 1
-fi
-
-if [[ "$WITH_LLAMA" -eq 1 ]]; then
   LLAMA_DIRTY="$(git -C "$LLAMA_DIR" status --porcelain)"
   if [[ -n "$LLAMA_DIRTY" ]]; then
     echo "Error: third_party/llama.cpp working tree '$LLAMA_DIR' is not clean. Commit or stash changes first." >&2
@@ -176,7 +211,7 @@ if [[ "$WITH_LLAMA" -eq 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Pre-flight atomic dry-run in an isolated detached worktree (+ llama check)
+# 3. Pre-flight atomic dry-run in an isolated detached worktree (+ llama check)
 # ---------------------------------------------------------------------------
 TMP_WT=""
 APPLYING=0
@@ -190,6 +225,9 @@ cleanup_and_rollback() {
     echo "Error: patch application failed (exit $rc); rolling back ..." >&2
     if [[ "$XOLOTL_MODIFIED" -eq 1 ]]; then
       git -C "$TARGET" am --abort >/dev/null 2>&1 || true
+      if [[ -n "$ORIG_XOLOTL_REF" ]]; then
+        git -C "$TARGET" checkout -f "$ORIG_XOLOTL_REF" >/dev/null 2>&1 || true
+      fi
       git -C "$TARGET" reset --hard "$ORIG_XOLOTL_HEAD" >/dev/null 2>&1 || true
       echo "  rolled back Xolotl to $ORIG_XOLOTL_HEAD" >&2
     fi
@@ -216,10 +254,14 @@ if [[ "$WITH_LLAMA" -eq 1 ]]; then
 fi
 
 TMP_WT="$(mktemp -d "${TMPDIR:-/tmp}/xolotl-patch-check.XXXXXX")"
-echo "Pre-flight: testing sequential git am of all $EXPECTED_PATCH_COUNT patches in temporary detached worktree ..."
-git -C "$TARGET" worktree add --detach "$TMP_WT" "$ORIG_XOLOTL_HEAD" >/dev/null 2>&1
-git -C "$TMP_WT" -c user.name="patch-check" -c user.email="patch-check@example.invalid" \
-  -c commit.gpgsign=false am --3way "${PATCHES[@]}" >/dev/null
+echo "Pre-flight: testing sequential git am --3way of all $EXPECTED_PATCH_COUNT patches at ${DRY_RUN_BASE:0:8} in temporary detached worktree ..."
+git -C "$TARGET" worktree add --detach "$TMP_WT" "$DRY_RUN_BASE" >/dev/null 2>&1
+if ! git -C "$TMP_WT" -c user.name="patch-check" -c user.email="patch-check@example.invalid" \
+  -c commit.gpgsign=false am --3way "${PATCHES[@]}" >/dev/null; then
+  echo "Error: 3-way patch dry-run failed against ${DRY_RUN_BASE:0:8}; target repository was left untouched." >&2
+  echo "       Retry with --checkout-tested-base (verified base: $XOLOTL_BASE) or rebase the patches." >&2
+  exit 1
+fi
 git -C "$TARGET" worktree remove --force "$TMP_WT" >/dev/null 2>&1
 rm -rf "$TMP_WT"
 git -C "$TARGET" worktree prune >/dev/null 2>&1 || true
@@ -231,9 +273,15 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 5. Apply patches (with automatic rollback via trap on any failure)
+# 4. Apply patches (with automatic rollback via trap on any failure)
 # ---------------------------------------------------------------------------
 APPLYING=1
+
+if [[ "$CHECKOUT_TESTED_BASE" -eq 1 && "$ORIG_XOLOTL_HEAD" != "$XOLOTL_BASE" ]]; then
+  echo "Checking out verified base $XOLOTL_BASE in $TARGET ..."
+  XOLOTL_MODIFIED=1
+  git -C "$TARGET" checkout --detach "$XOLOTL_BASE"
+fi
 
 if [[ "$WITH_LLAMA" -eq 1 ]]; then
   echo "Applying vendored llama.cpp patch to $LLAMA_DIR ..."

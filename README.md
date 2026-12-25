@@ -4,7 +4,7 @@ RTX 5090 single-GPU optimization patch series, reproducible 3-tier memory config
 
 > 日本語版ドキュメント: [docs/README.ja.md](docs/README.ja.md)
 
-This repository is a lightweight companion to upstream [`Indras-Mirror/Xolotl`](https://github.com/Indras-Mirror/Xolotl) (pinned base commit `ae7d6c8555740510bd9658f436b96a2f02291b80`). It contains **no model weights or raw logs**—only:
+This repository is a lightweight companion to upstream [`Indras-Mirror/Xolotl`](https://github.com/Indras-Mirror/Xolotl) (applied via `git am --3way` onto upstream `main`; the verified reference base is single-sourced in `patches/apply-patches.sh` as `XOLOTL_BASE` and printed by `./patches/apply-patches.sh --print-tested-base`). It contains **no model weights or raw logs**—only:
 - **`patches/`**: 7 clean, topic-scoped `git am` patches + vendored `llama.cpp` patch (`6050b467c07a95c7b87debd4ddac2f8ba8d9b807`) + hardened `apply-patches.sh` (SHA-256 verification, strict base-commit checks, worktree dry-run, automatic rollback)
 - **`artifacts/`**: Small non-weight routing/calibration artifacts (`rank-ista-1214-opt.bin`, `dspark-1214-opt-counts.txt`) + [artifacts/README.md](artifacts/README.md) with formats, SHA-256 checksums, and from-scratch regeneration instructions
 - **`configs/`**: Generalized Blackwell `sm_120a` build script, dual-NVMe blob/artifact prep script (`prepare-artifacts-and-blobs.sh`), launcher (`engine.sh.example`), and Vision / Vision+LoRA JSON profiles
@@ -69,7 +69,7 @@ Rather than labeling the entire stack "mathematically lossless", each optimizati
 
 ## 4. 7-Commit Patch Series (`patches/`)
 
-All changes are cleanly separated into 7 topic commits based on `Indras-Mirror/Xolotl` `ae7d6c8555740510bd9658f436b96a2f02291b80` (with vendored `third_party/llama.cpp` pinned at `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`):
+All changes are cleanly separated into 7 topic commits applicable via `git am --3way` onto upstream `Indras-Mirror/Xolotl` `main` (check the verified reference base with `./patches/apply-patches.sh --print-tested-base`; vendored `third_party/llama.cpp` is pinned at `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`):
 
 | Patch | Area | Key Changes |
 | --- | --- | --- |
@@ -81,14 +81,28 @@ All changes are cleanly separated into 7 topic commits based on `Indras-Mirror/X
 | `0006-opt-exact-*.patch` | Exact (`Opt v4`) | True zero-copy 4 KiB-aligned `O_DIRECT` via `read_part_cap` in `gpu_run_n_ex`/`gpu_run`, device-direct `pass_v` `o_fn` (`STRATA_X_DEV=1`, eliminating 80 round-trip PCIe transfers/pass), 3-tier `arena_victim()` tail + `im.pf_e` protection (removing `s_pf` sync stalls), subadditive `DraftPolicy` guard + `stale()` re-probe, `d3_bank` slot expansion (`STRATA_D3_STAGE_SLOTS=32`). |
 | `0007-opt-lora-*.patch` | LoRA / Engram | Full 82-projection FP32 `--lora` (including `engram_kv`), preserving `STRATA_SHEXP_GLU=1` fusion (+3.4 MiB VRAM), plus 5-shard standalone `--engram` GGUF loading. |
 
-Apply and verify (hardened `apply-patches.sh` checks exact patch count = 7, SHA-256 digests, clean working trees, strict pinned base commits by default, worktree/submodule support, atomic pre-flight dry-run in a detached worktree, and automatic rollback on failure; pass `--allow-base-mismatch` only if intentionally testing another base commit):
+Apply and verify (hardened `apply-patches.sh` checks exact patch count = 7, SHA-256 digests, clean working trees, strict `third_party/llama.cpp` base pinning at `6050b467` unless `--allow-llama-base-mismatch` is passed, atomic pre-flight `git am --3way` dry-run in a detached worktree, and automatic rollback on failure; it operates on the target repo's current `HEAD`, so create an `opt/rtx5090` branch to keep local `main` clean for upstream tracking. Use `--strict-base` to require `HEAD == XOLOTL_BASE`, or `--checkout-tested-base` to switch to the verified base commit):
 
 ```bash
-./patches/apply-patches.sh /path/to/Xolotl --check --with-llama-cpp
-./patches/apply-patches.sh /path/to/Xolotl --with-llama-cpp
-./configs/build-rtx5090.sh /path/to/Xolotl
+# 1. Fresh clone setup (create opt/rtx5090 branch & clone pinned llama.cpp)
+git clone https://github.com/Indras-Mirror/Xolotl.git
+git -C Xolotl switch -c opt/rtx5090 origin/main
 
-# To re-export sanitized patches from a rebased/updated Xolotl worktree and update SHA-256 digests:
+git clone https://github.com/ggml-org/llama.cpp.git \
+  Xolotl/third_party/llama.cpp
+git -C Xolotl/third_party/llama.cpp checkout \
+  6050b467c07a95c7b87debd4ddac2f8ba8d9b807
+
+# 2. Default: apply onto current HEAD (opt/rtx5090) using atomic 3-way dry-run validation
+./patches/apply-patches.sh --check --with-llama-cpp Xolotl
+./patches/apply-patches.sh --with-llama-cpp Xolotl
+./configs/build-rtx5090.sh Xolotl
+
+# Fallback for exact benchmark reproduction or upstream conflicts:
+./patches/apply-patches.sh --checkout-tested-base --with-llama-cpp Xolotl
+
+# Maintainers: re-export patches ONLY when the patch code itself changes or an upstream conflict
+# is resolved (routine upstream pulls do NOT require re-exporting or updating docs):
 ./patches/sync-from-worktree.sh --base main --branch opt/rtx5090 --dry-run /path/to/patched-Xolotl
 ./patches/sync-from-worktree.sh --base main --branch opt/rtx5090 /path/to/patched-Xolotl
 ```
@@ -250,10 +264,17 @@ On the dedicated 6-prompt refusal suite, both `ISTA Pure` and `ISTA + FP32 --lor
 # 1. Inspect saved benchmark summaries (no live server required)
 python3 benchmarks/scripts/bench_3modes_perf.py --summary benchmarks/results/perf_3modes_identical.json
 
-# 2. Verify patch integrity & apply onto a clean Indras-Mirror/Xolotl checkout (ae7d6c85)
-./patches/apply-patches.sh /path/to/Xolotl --check --with-llama-cpp
-./patches/apply-patches.sh /path/to/Xolotl --with-llama-cpp
-./configs/build-rtx5090.sh /path/to/Xolotl
+# 2. Clone Xolotl (keeping local main clean on opt/rtx5090) & pinned llama.cpp, then verify/apply patches
+git clone https://github.com/Indras-Mirror/Xolotl.git
+git -C Xolotl switch -c opt/rtx5090 origin/main
+git clone https://github.com/ggml-org/llama.cpp.git Xolotl/third_party/llama.cpp
+git -C Xolotl/third_party/llama.cpp checkout 6050b467c07a95c7b87debd4ddac2f8ba8d9b807
+
+./patches/apply-patches.sh --check --with-llama-cpp Xolotl
+./patches/apply-patches.sh --with-llama-cpp Xolotl
+#    (Or pin Xolotl to the verified reference base: --checkout-tested-base --with-llama-cpp;
+#     llama.cpp stays pinned to 6050b467 unless --allow-llama-base-mismatch is passed.)
+./configs/build-rtx5090.sh Xolotl
 
 # 3. Verify bundled PPL/KL corpus tokenization (DeepSeek-V3 BPE + BOS=0)
 python3 benchmarks/scripts/tokenize_ppl_corpus.py \

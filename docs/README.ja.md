@@ -2,7 +2,7 @@
 
 > English README: [../README.md](../README.md)
 
-このリポジトリは、上流 [`Indras-Mirror/Xolotl`](https://github.com/Indras-Mirror/Xolotl)（ベースコミット `ae7d6c8555740510bd9658f436b96a2f02291b80`、`third_party/llama.cpp` `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`）上で **`DeepSeek-V4.1-Flash-1214` (763B MoE)** を **RTX 5090 (32 GB GDDR7) + Ryzen 7 9700X (8C/16T Zen 5 AVX-512) + 96 GB DDR5 物理メモリ（Linux MemTotal 93.1 GiB / systemd cgroup 上限 `MemoryMax=89G` [89 GiB]・`MemorySwapMax=0` / Pinned MoE Arena 72.5 GiB Vision・73.5 GiB Text）+ デュアル NVMe** で高速・高精度に動作させるための最適化パッチ群・同梱成果物・設定テンプレート・実測ベンチマーク＆品質分析データ集です。
+このリポジトリは、上流 [`Indras-Mirror/Xolotl`](https://github.com/Indras-Mirror/Xolotl)（`main` ブランチへ `git am --3way` 適用可。検証済みリファレンスベースは `patches/apply-patches.sh` の `XOLOTL_BASE` に一元管理され、`./patches/apply-patches.sh --print-tested-base` で確認可能。`third_party/llama.cpp` は `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`）上で **`DeepSeek-V4.1-Flash-1214` (763B MoE)** を **RTX 5090 (32 GB GDDR7) + Ryzen 7 9700X (8C/16T Zen 5 AVX-512) + 96 GB DDR5 物理メモリ（Linux MemTotal 93.1 GiB / systemd cgroup 上限 `MemoryMax=89G` [89 GiB]・`MemorySwapMax=0` / Pinned MoE Arena 72.5 GiB Vision・73.5 GiB Text）+ デュアル NVMe** で高速・高精度に動作させるための最適化パッチ群・同梱成果物・設定テンプレート・実測ベンチマーク＆品質分析データ集です。
 
 ---
 
@@ -119,13 +119,27 @@
 # 保存済みベンチマーク JSON からの表再表示
 python3 benchmarks/scripts/bench_3modes_perf.py --summary benchmarks/results/perf_3modes_identical.json
 
-# 上流 Indras-Mirror/Xolotl (ae7d6c85) へのパッチ整合検証＆適用・ビルド
-# （デフォルトでベースコミット厳格一致を要求。別ベース検証時のみ --allow-base-mismatch）
-./patches/apply-patches.sh <XOLOTL_DIR> --check --with-llama-cpp
-./patches/apply-patches.sh <XOLOTL_DIR> --with-llama-cpp
-./configs/build-rtx5090.sh <XOLOTL_DIR>
+# 1. 新規クローン準備（ローカル main を上流追従用にクリーン維持するため opt/rtx5090 を作成し、pinned llama.cpp を配置）
+git clone https://github.com/Indras-Mirror/Xolotl.git
+git -C Xolotl switch -c opt/rtx5090 origin/main
 
-# パッチ適用済みワークツリーから patches/ への再エクスポート & apply-patches.sh のベース/SHA-256 自動更新
+git clone https://github.com/ggml-org/llama.cpp.git \
+  Xolotl/third_party/llama.cpp
+git -C Xolotl/third_party/llama.cpp checkout \
+  6050b467c07a95c7b87debd4ddac2f8ba8d9b807
+
+# 2. パッチ整合検証＆適用・ビルド
+# （現在の HEAD [= opt/rtx5090] に対し一時 worktree 上の git am --3way ドライラン成功を基準に適用。
+#   Xolotl ベース厳密一致強制は --strict-base、llama.cpp は常に 6050b467 固定［緩和は --allow-llama-base-mismatch 明示時のみ］）
+./patches/apply-patches.sh --check --with-llama-cpp Xolotl
+./patches/apply-patches.sh --with-llama-cpp Xolotl
+./configs/build-rtx5090.sh Xolotl
+
+# ベンチマーク厳密再現や上流競合時は、検証済みリファレンスベースへ自動チェックアウトして適用
+./patches/apply-patches.sh --checkout-tested-base --with-llama-cpp Xolotl
+
+# 開発者向け: パッチ自体のコード変更や上流競合解消を行った時のみ再エクスポート
+# （日常の上流追従では再出力やドキュメントのハッシュ更新は不要）
 ./patches/sync-from-worktree.sh --base main --branch opt/rtx5090 --dry-run <PATCHED_XOLOTL_DIR>
 ./patches/sync-from-worktree.sh --base main --branch opt/rtx5090 <PATCHED_XOLOTL_DIR>
 
