@@ -1,0 +1,79 @@
+From 00b796770e6fbeffb88e90421e0e28fe1fd012cb Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Sat, 19 Dec 2026 19:56:52 +0900
+Subject: [PATCH 3/7] opt(moe): partial VRAM-resident skip and tail protection
+ in RAM arena
+
+- Add STRATA_ARENA_SKIP_HEAD / STRATA_ARENA_SKIP_GIB in arena_order() so auto-slots (--serve)
+  omits only top never-evicted VRAM experts from the 70 GiB pinned RAM arena
+- Protect slots >= STRATA_ARENA_SKIP_HEAD in arena_victim() under STRATA_ARENA_DEDUP=1 so
+  keep-cache regrow restores from pinned RAM over PCIe 5.0 instead of NVMe
+---
+ tools/v41/engine/ds41_moe.cpp | 25 +++++++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/tools/v41/engine/ds41_moe.cpp b/tools/v41/engine/ds41_moe.cpp
+index 47a77bde..581b96ca 100644
+--- a/tools/v41/engine/ds41_moe.cpp
++++ b/tools/v41/engine/ds41_moe.cpp
+@@ -3560,14 +3560,26 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
+ 
+ /// The arena's ranking: with `arena_skip_resident`, minus the head the VRAM seed takes
+ /// (the same walk as the cache seed: ranked order, up to `slots` experts or the `slot_gib` bytes).
++/// STRATA_ARENA_SKIP_HEAD / STRATA_ARENA_SKIP_GIB cap how much of the VRAM seed is omitted from the RAM arena so
++/// keep-cache's evictable VRAM tail remains backed by pinned RAM (PCIe regrow instead of NVMe file reads).
+ std::vector<std::pair<int32_t, int32_t>> arena_order(const Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& ranked) {
+-    if (!(im.cfg.arena_skip_resident && !im.cfg.no_cache && im.cfg.slots > 0)) return ranked;
+-    const double budget = im.cfg.slot_gib > 0 ? im.cfg.slot_gib * 1073741824.0 : (double) im.cfg.slots * (double) im.blob;
++    if (!im.cfg.arena_skip_resident) return ranked;
++    static const int64_t skip_head_env = std::getenv("STRATA_ARENA_SKIP_HEAD") ? std::atoll(std::getenv("STRATA_ARENA_SKIP_HEAD")) : -1;
++    static const double skip_gib_env = std::getenv("STRATA_ARENA_SKIP_GIB") ? std::atof(std::getenv("STRATA_ARENA_SKIP_GIB")) : -1.0;
++    const bool explicit_skip = skip_head_env > 0 || skip_gib_env > 0.0;
++    if (!explicit_skip && (im.cfg.no_cache || im.cfg.slots <= 0)) return ranked;
++    const int64_t max_slots = skip_head_env >= 0
++        ? (im.cfg.slots > 0 ? std::min<int64_t>(im.cfg.slots, skip_head_env) : skip_head_env)
++        : im.cfg.slots;
++    if (max_slots <= 0) return ranked;
++    double budget = im.cfg.slot_gib > 0 ? im.cfg.slot_gib * 1073741824.0
++                  : (im.cfg.slots > 0 ? (double) im.cfg.slots * (double) im.blob : 1e18);
++    if (skip_gib_env >= 0.0) budget = std::min(budget, skip_gib_env * 1073741824.0);
+     std::vector<char> res((size_t) (im.g.n_layers * im.g.n_experts), 0);
+     double used = 0;
+     int64_t n = 0;
+     for (const auto& le : ranked) {
+-        if (n >= im.cfg.slots) break;
++        if (n >= max_slots) break;
+         if (!im.g.routed(le.first) || le.second < 0 || le.second >= im.g.n_experts) continue;
+         char& r = res[(size_t) (le.first * im.g.n_experts + le.second)];
+         if (r) continue;
+@@ -3577,6 +3589,9 @@ std::vector<std::pair<int32_t, int32_t>> arena_order(const Ds41MoeImpl& im, cons
+         used += (double) b;
+         ++n;
+     }
++    if (skip_head_env >= 0 || skip_gib_env >= 0.0)
++        std::fprintf(stderr, "arena: partial resident skip -> %lld of %lld VRAM slots (%.2f GiB) omitted from RAM arena\n",
++                     (long long) n, (long long) im.cfg.slots, used / 1073741824.0);
+     std::vector<std::pair<int32_t, int32_t>> rest;
+     rest.reserve(ranked.size());
+     for (const auto& le : ranked)
+@@ -4909,6 +4924,7 @@ int32_t arena_victim(Ds41MoeImpl& im, int64_t layer, uint64_t need, const int32_
+     Gpu& gp = *im.gpu;
+     const int64_t NX = im.g.n_experts;
+     static const bool dedup = std::getenv("STRATA_ARENA_DEDUP") && std::getenv("STRATA_ARENA_DEDUP")[0] == '1';
++    static const int64_t dedup_head = std::getenv("STRATA_ARENA_SKIP_HEAD") ? std::atoll(std::getenv("STRATA_ARENA_SKIP_HEAD")) : -1;
+     int32_t victim = -1, dup = -1;
+     int64_t best = INT64_MAX, best_dup = INT64_MAX;
+     for (int64_t v = 0; v < NX; ++v) {
+@@ -4921,7 +4937,8 @@ int32_t arena_victim(Ds41MoeImpl& im, int64_t layer, uint64_t need, const int32_
+         for (int r = 0; r < ntaken && !t; ++r) t = taken[r] == (int32_t) v;
+         if (t) continue;
+         if (u < best) { best = u; victim = (int32_t) v; }
+-        if (dedup && u < best_dup && gp.cache && gp.cache->slot_of(layer, v) >= 0) { best_dup = u; dup = (int32_t) v; }
++        const int32_t csl = (dedup && gp.cache) ? gp.cache->slot_of(layer, v) : -1;
++        if (csl >= 0 && (dedup_head < 0 || csl < dedup_head) && u < best_dup) { best_dup = u; dup = (int32_t) v; }
+     }
+     return dup >= 0 ? dup : victim;
+ }
+-- 
+2.53.0
+

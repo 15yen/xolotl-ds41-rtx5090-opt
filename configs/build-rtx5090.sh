@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build Xolotl ds41_generate for NVIDIA RTX 5090 (Blackwell sm_120a) + Zen 5 AVX-512 host.
+# Run from the root of your patched Indras-Mirror/Xolotl checkout, or pass it as $1.
+
+XOLOTL_DIR="${1:-$PWD}"
+cd "$XOLOTL_DIR"
+
+if [[ -d "$PWD/.venv/bin" ]]; then
+  export PATH="$PWD/.venv/bin:$PATH"
+fi
+
+LLAMA_PIN="6050b467c07a95c7b87debd4ddac2f8ba8d9b807"
+CUR_PIN="$(git -C third_party/llama.cpp rev-parse HEAD)"
+if [[ "$CUR_PIN" != "$LLAMA_PIN" ]]; then
+  echo "Warning: third_party/llama.cpp HEAD is $CUR_PIN (tested pin: $LLAMA_PIN)" >&2
+fi
+
+cmake -S . -B build-xolotl -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GGML_CUDA=ON \
+  -DSTRATA_MMQ_KQUANTS=ON -DSTRATA_MMQ_IQ1M=ON -DSTRATA_MMQ_TAB=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="${CMAKE_CUDA_ARCHITECTURES:-120a}" \
+  -DCMAKE_CUDA_COMPILER="${CMAKE_CUDA_COMPILER:-/usr/local/cuda/bin/nvcc}" \
+  -DSTRATA_GGML_DIR="$PWD/third_party/llama.cpp" \
+  -DSTRATA_DSV41_FQ_OP=ON -DSTRATA_DSV41_HC_MIX=ON \
+  -DSTRATA_DSV41_ROUTE_OP=ON -DSTRATA_DSV41_COPIES_OP=ON \
+  -DXOLOTL_BUILD_MISTRAL=OFF \
+  -DSTRATA_BUILD_TESTS=OFF
+
+cmake --build build-xolotl --target ds41_generate ds41_engram_hot -j "${BUILD_JOBS:-16}"

@@ -1,0 +1,534 @@
+From 8a565d23c0f33930bbd449675e5945ffa75e8700 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Sat, 19 Dec 2026 19:56:52 +0900
+Subject: [PATCH 4/7] opt(prefill): async multi-span dense batching,
+ upload_span memo, and vision Engram ahead
+
+- Pin host_fn/host_ids/host_wts with cudaHostRegisterDefault and span_pin_buf with cudaMallocHost
+- Memoize multi-span upload_span across layers for batches > 512 tokens
+- Add STRATA_ASYNC_SPANS=1 batched attn_router_spans(_kv) and finish_spans (STRATA_FINISH_CHUNK)
+- Allow STRATA_DS41_ENGRAM_AHEAD under --vision with binary-searched image position DEAD marking
+---
+ tools/v41/engine/ds41_dense.cpp    | 327 +++++++++++++++++++++++++----
+ tools/v41/engine/ds41_dense.hpp    |   3 +
+ tools/v41/engine/ds41_generate.cpp |  15 +-
+ 3 files changed, 293 insertions(+), 52 deletions(-)
+
+diff --git a/tools/v41/engine/ds41_dense.cpp b/tools/v41/engine/ds41_dense.cpp
+index 28ed4fec..c648ca0c 100644
+--- a/tools/v41/engine/ds41_dense.cpp
++++ b/tools/v41/engine/ds41_dense.cpp
+@@ -124,9 +124,9 @@ struct Allo {
+     std::set<const void *> compute_bufs;
+     ~Allo() { if (a) ggml_gallocr_free(a); }
+     bool alloc(ggml_cgraph * g, bool reuse) {
+-        auto it = graph_epoch.find(g);
++        auto it = reuse ? graph_epoch.find(g) : graph_epoch.end();
+         if (reuse && g->uid != 0 && it != graph_epoch.end() && it->second == epoch) return true;
+-        if (it != graph_epoch.end() && it->second != epoch) {
++        if (reuse && it != graph_epoch.end() && it->second != epoch) {
+             auto computed = [&](const ggml_tensor * t) { return t && t->buffer && compute_bufs.count(t->buffer); };
+             auto unbind = [&](ggml_tensor * t) {
+                 if (computed(t) || (t->view_src && computed(t->view_src))) { t->data = nullptr; t->buffer = nullptr; }
+@@ -148,19 +148,21 @@ struct Allo {
+         if (!ggml_gallocr_alloc_graph(a, g)) { failed = true; ++epoch; return false; }
+         failed = false;
+         if (ggml_gallocr_get_buffer_size(a, 0) != before && before != 0) ++epoch;
+-        auto note = [&](const ggml_tensor * t) {
+-            if (!t || !t->buffer) return;
+-            if (ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) compute_bufs.insert(t->buffer);
+-            else compute_bufs.erase(t->buffer);
+-        };
+-        for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
+-            const ggml_tensor * t = ggml_graph_node(g, i);
+-            note(t);
+-            for (int j = 0; j < GGML_MAX_SRC; ++j) note(t->src[j]);
++        if (reuse) {
++            auto note = [&](const ggml_tensor * t) {
++                if (!t || !t->buffer) return;
++                if (ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) compute_bufs.insert(t->buffer);
++                else compute_bufs.erase(t->buffer);
++            };
++            for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
++                const ggml_tensor * t = ggml_graph_node(g, i);
++                note(t);
++                for (int j = 0; j < GGML_MAX_SRC; ++j) note(t->src[j]);
++            }
++            for (int i = 0; i < g->n_leafs; ++i) note(g->leafs[i]);
++            graph_epoch[g] = epoch;
++            g->uid = ggml_graph_next_uid();
+         }
+-        for (int i = 0; i < g->n_leafs; ++i) note(g->leafs[i]);
+-        graph_epoch[g] = epoch;
+-        if (reuse) g->uid = ggml_graph_next_uid();
+         return true;
+     }
+ };
+@@ -363,6 +365,14 @@ struct Ds41Dense::Impl {
+     // tensors (upload_inputs) or their reallocation (alloc_state) resets it.
+     int64_t span_memo_pos0 = -1;
+     int span_memo_col0 = -1, span_memo_n = -1;
++    int64_t span_batch_memo_pos0 = -1;
++    std::vector<int32_t> span_col_n_memo;
++    int32_t * span_pin_buf = nullptr;
++    int32_t * span_widx_pin = nullptr, * span_sidx_pin = nullptr;
++    int32_t * span_wslot_pin = nullptr, * span_sslot_pin = nullptr;
++    size_t span_pin_slots = 0;
++    std::vector<void *> cuda_reg_ptrs;
++    bool host_rb_pinned = false;
+     // STRATA_INPUT_PACK: a single-token pass's inputs as one batched copy (upload_inputs / flush_pack)
+     std::vector<uint8_t> pack_host;
+     std::vector<void *> pack_dst;
+@@ -551,6 +561,11 @@ struct Ds41Dense::Impl {
+     std::map<std::pair<int, int>, std::vector<ggml_tensor *>> fpredict_ahead; // finish_predict_ahead extra outputs
+ 
+     ~Impl() {
++#ifdef DS41_HAVE_CUDA
++        for (void * p : cuda_reg_ptrs) (void) cudaHostUnregister(p);
++        cuda_reg_ptrs.clear();
++        if (span_pin_buf) { (void) cudaFreeHost(span_pin_buf); span_pin_buf = nullptr; }
++#endif
+         if (lp.buf) ggml_backend_buffer_free(lp.buf);
+         if (lp.ctx) ggml_free(lp.ctx);
+         if (ev_pred) ggml_backend_event_free(ev_pred);
+@@ -2911,6 +2926,7 @@ static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
+     im.i_img = im.vision ? ggml_new_tensor_1d(c, GGML_TYPE_F32, NC) : nullptr;   // vision: the image-position mask
+     im.i_widx = ggml_new_tensor_1d(c, GGML_TYPE_I32, im.SWA * NC);
+     im.span_memo_pos0 = -1;   // new tensors: nothing uploaded yet
++    im.span_batch_memo_pos0 = -1;
+     im.i_wmask = ggml_new_tensor_2d(c, GGML_TYPE_F32, im.SWA, NC);
+     im.i_wslot = ggml_new_tensor_1d(c, GGML_TYPE_I32, std::min<int64_t>(NC, im.RAW));
+     for (int r = 1; r <= 2; ++r) {
+@@ -3377,14 +3393,42 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
+             im.host_xwts.resize((size_t) (im.NU * NCM));
+         }
+ #ifdef DS41_HAVE_CUDA
+-        // pinned too: attn_router reads fn / ids / wts back with three async copies and one sync (truly async only from
+-        // pinned memory)
++        // Pin host_ids / host_wts / host_fn with cudaHostRegisterDefault (ggml_backend_cuda_register_host_buffer is a
++        // no-op without GGML_CUDA_REGISTER_HOST and passes ReadOnly, which cannot back D2H readbacks), and allocate
++        // disjoint pinned staging slices for upload_span's index uploads so batch spans stream without host stalls.
+         if (!im.cpu) {
+-            ggml_backend_cuda_register_host_buffer(im.host_ids.data(), im.host_ids.size() * 4);
+-            ggml_backend_cuda_register_host_buffer(im.host_wts.data(), im.host_wts.size() * 4);
++            auto reg_rw = [&](void * p, size_t bytes) -> bool {
++                if (!p || bytes == 0) return true;
++                if (cudaHostRegister(p, bytes, cudaHostRegisterDefault) == cudaSuccess) {
++                    im.cuda_reg_ptrs.push_back(p);
++                    return true;
++                }
++                (void) cudaGetLastError();
++                return false;
++            };
++            const bool p_fn = reg_rw(im.host_fn.empty() ? nullptr : im.host_fn.data(), im.host_fn.size() * 4);
++            const bool p_id = reg_rw(im.host_ids.data(), im.host_ids.size() * 4);
++            const bool p_wt = reg_rw(im.host_wts.data(), im.host_wts.size() * 4);
+             if (!im.host_xids.empty()) {
+-                ggml_backend_cuda_register_host_buffer(im.host_xids.data(), im.host_xids.size() * 4);
+-                ggml_backend_cuda_register_host_buffer(im.host_xwts.data(), im.host_xwts.size() * 4);
++                (void) reg_rw(im.host_xids.data(), im.host_xids.size() * 4);
++                (void) reg_rw(im.host_xwts.data(), im.host_xwts.size() * 4);
++            }
++            im.host_rb_pinned = p_fn && p_id && p_wt;
++            const size_t nslots = (size_t) (NCM / 16 + 4);
++            const size_t n_widx = (size_t) (im.SWA * NCM);
++            const size_t n_sidx = (size_t) (2 * NCM);
++            const size_t n_wslot = nslots * (size_t) im.RAW;
++            const size_t n_sslot = nslots * 2;
++            const size_t total_ints = n_widx + n_sidx + n_wslot + n_sslot;
++            if (cudaMallocHost((void **) &im.span_pin_buf, total_ints * sizeof(int32_t)) == cudaSuccess) {
++                im.span_pin_slots = nslots;
++                im.span_widx_pin = im.span_pin_buf;
++                im.span_sidx_pin = im.span_widx_pin + n_widx;
++                im.span_wslot_pin = im.span_sidx_pin + n_sidx;
++                im.span_sslot_pin = im.span_wslot_pin + n_wslot;
++            } else {
++                (void) cudaGetLastError();
++                im.span_pin_buf = nullptr;
+             }
+         }
+         if (!im.cpu && pin_rb()) {
+@@ -3574,10 +3618,17 @@ static bool engram_ready(Ds41Dense::Impl & im) {
+         ggml_backend_tensor_set(im.i_eng[e], im.eng_rows[e].data(), 0, im.eng_rows[e].size() * 4);
+     // STRATA_DS41_ENGRAM_AHEAD: eng_rows is free again (the copy above is synchronous): the next chunk's reads go
+     // into it now.  Its tokens are recorded first (positions past this pass: they take no part in this pass's hashes,
+-    // which start() took already, and the next pass sets them again before anything hashes them)
+-    if (engram_ahead_on() && !im.eng_next_tids.empty() && !im.vision && !im.eng_ahead) {
++    // which start() took already, and the next pass sets them again before anything hashes them); image positions are
++    // marked DEAD identically to upload_inputs so --vision servers also overlap multi-batch Engram reads.
++    if (engram_ahead_on() && !im.eng_next_tids.empty() && !im.eng_ahead) {
+         const int nn = (int) im.eng_next_tids.size();
+-        for (int t = 0; t < nn; ++t) im.engram.set_token(im.eng_next_pos0 + t, im.eng_next_tids[(size_t) t]);
++        for (int t = 0; t < nn; ++t) {
++            const int64_t p = im.eng_next_pos0 + t;
++            if (im.vision && im.n_vis > 0 && std::binary_search(im.vis_pos, im.vis_pos + im.n_vis, p))
++                im.engram.set_dead(p);
++            else
++                im.engram.set_token(p, im.eng_next_tids[(size_t) t]);
++        }
+         im.eng_ahead = im.engram.start(im.eng_next_pos0, nn, im.eng_rows, im.err);
+         if (!im.eng_ahead) return false;
+         im.eng_ahead_pos0 = im.eng_next_pos0;
+@@ -3664,6 +3715,7 @@ static bool flush_pack(Ds41Dense::Impl & im) {
+ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack) {
+     Impl & im = *this;
+     im.span_memo_pos0 = -1;   // this writes i_widx / i_wslot / i_sidx / i_sslot: upload_span's memo is stale
++    im.span_batch_memo_pos0 = -1;
+     const int64_t D = im.D, SWA = im.SWA, RAW = im.RAW;
+     // STRATA_INPUT_PACK (pack: begin()'s single-token pass): the inputs below are gathered and go out as ONE batched
+     // copy at the end (flush_pack), not one synchronous ggml_backend_tensor_set each
+@@ -3811,8 +3863,8 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
+ void Ds41Dense::engram_next(const int * tids, int n, int pos0) {
+     Impl & im = *p_;
+     im.eng_next_tids.clear();
+-    // only a prompt-sized chunk (> 64 rows: a smaller pass reads its rows synchronously into eng_rows) of text
+-    if (!engram_ahead_on() || !im.engram.enabled() || im.vision || !tids || n <= 64 || pos0 < 0 ||
++    // only a prompt-sized chunk (> 64 rows: a smaller pass reads its rows synchronously into eng_rows)
++    if (!engram_ahead_on() || !im.engram.enabled() || !tids || n <= 64 || pos0 < 0 ||
+         (int64_t) pos0 + n > im.cfg.ctx_max) return;
+     im.eng_next_tids.assign(tids, tids + n);
+     im.eng_next_pos0 = pos0;
+@@ -3858,6 +3910,7 @@ bool Ds41Dense::begin(const int * tids, int n, int pos0) {
+ bool Ds41Dense::Impl::upload_rows(const Ds41Dense::Row * rows, int n) {
+     Impl & im = *this;
+     im.span_memo_pos0 = -1;   // i_widx / i_wslot / i_sidx / i_sslot are rewritten
++    im.span_batch_memo_pos0 = -1;
+     const int64_t D = im.D, SWA = im.SWA, RAW = im.RAW;
+     im.host_emb.resize((size_t) (D * n));
+     for (int t = 0; t < n; ++t) {
+@@ -4040,22 +4093,36 @@ bool Ds41Dense::begin_batch(const int * tids, int B, int pos0) {
+         ggml_init_params p = { meta.size(), meta.data(), true };
+         ggml_context * gc = ggml_init(p);
+         ggml_cgraph * gf = build_init(im, gc, sn, c0);
+-        const bool ok = im.compute(gf, false);
++        const bool ok = im.compute(gf, false, !im.cpu && i + 1 < nb);
+         ggml_free(gc);
+-        if (!ok) { im.err = "batch init failed"; return false; }
++        if (!ok) {
++            if (!im.cpu) ggml_backend_synchronize(im.backend);
++            im.err = "batch init failed";
++            return false;
++        }
+     }
+     return true;
+ }
+ 
++static bool async_spans_on() {
++    static const bool on = !(std::getenv("STRATA_ASYNC_SPANS") && std::getenv("STRATA_ASYNC_SPANS")[0] == '0');
++    return on;
++}
++
++static int finish_chunk_cols() {
++    static const int w = std::getenv("STRATA_FINISH_CHUNK") ? std::max(16, std::atoi(std::getenv("STRATA_FINISH_CHUNK"))) : 4096;
++    return w;
++}
++
+ // The per-span inputs of one layer-major sub-batch: the sub-batch's own pass_cap (the graphs read it) and the
+ // PASS-LOCAL row maps (the pass's own rows / states sit at the end of the [ring | pass rows] they index, so they are
+ // recomputed from the sub-batch's own position - upload_inputs laid them out for the whole batch, correct only at
+ // col0 = 0).  Shared by attn_router_span and attn_router_span_kv.
+ // A span is a whole sub-batch (col0 % S == 0) or, when a sub-batch's graph did not fit, a narrower piece of one
+ // (attn_router_span): a piece at an unaligned column gets the pass_cap of its own end position.
+-static bool upload_span(Ds41Dense::Impl & im, int col0, int n) {
++static bool upload_span(Ds41Dense::Impl & im, int col0, int n, bool async_ok = false) {
+     if (col0 < 0 || n < 1 || im.S < 1 || (int64_t) col0 + n > im.batch) { im.err = "bad span"; return false; }
+-    if (col0 % im.S == 0) {
++    if (col0 % im.S == 0 && ((int64_t) n == im.S || (int64_t) col0 + n == im.batch)) {
+         const size_t si = (size_t) (col0 / im.S);
+         if (si >= im.span_cap.size()) { im.err = "bad span"; return false; }
+         im.pass_cap[0] = im.span_cap[si][0];
+@@ -4070,8 +4137,21 @@ static bool upload_span(Ds41Dense::Impl & im, int col0, int n) {
+     im.span_memo_pos0 = (int64_t) im.batch_pos0;
+     im.span_memo_col0 = col0;
+     im.span_memo_n = n;
+-    {
+-        std::vector<int32_t> widx((size_t) (im.SWA * n));
++
++    static constexpr int kSlotGrain = 16;
++    if (!memo_on || im.span_batch_memo_pos0 != (int64_t) im.batch_pos0) {
++        im.span_col_n_memo.assign((size_t) (im.NCmax / kSlotGrain + 4), -1);
++        im.span_batch_memo_pos0 = (int64_t) im.batch_pos0;
++    }
++    const bool aligned_slot = (col0 % kSlotGrain == 0) && (size_t) (col0 / kSlotGrain) < im.span_col_n_memo.size();
++    const size_t slot_idx = aligned_slot ? (size_t) (col0 / kSlotGrain) : 0;
++    const bool idx_hit = memo_on && aligned_slot && im.span_col_n_memo[slot_idx] == n;
++    const bool use_pin = async_ok && !im.cpu && im.span_pin_buf != nullptr && aligned_slot && slot_idx < im.span_pin_slots;
++
++    if (!idx_hit) {
++        std::vector<int32_t> widx_vec;
++        int32_t * widx = use_pin ? (im.span_widx_pin + (size_t) col0 * im.SWA)
++                                 : (widx_vec.resize((size_t) (im.SWA * n)), widx_vec.data());
+         for (int t = 0; t < n; ++t) {
+             const int64_t p = pbase + t;
+             for (int64_t j = 0; j < im.SWA; ++j) {
+@@ -4079,29 +4159,40 @@ static bool upload_span(Ds41Dense::Impl & im, int col0, int n) {
+                 widx[(size_t) (t * im.SWA + j)] = q < 0 ? 0 : (int32_t) (q >= pbase ? im.RAW + (q - pbase) : q % im.RAW);
+             }
+         }
+-        ggml_backend_tensor_set(im.i_widx, widx.data(), (size_t) col0 * im.SWA * 4, widx.size() * 4);
+-    }
+-    {
+-        std::vector<int32_t> si((size_t) (2 * n));
++        if (use_pin) ggml_backend_tensor_set_async(im.backend, im.i_widx, widx, (size_t) col0 * im.SWA * 4, (size_t) (im.SWA * n) * 4);
++        else ggml_backend_tensor_set(im.i_widx, widx, (size_t) col0 * im.SWA * 4, (size_t) (im.SWA * n) * 4);
++
++        std::vector<int32_t> si_vec;
++        int32_t * si = use_pin ? (im.span_sidx_pin + (size_t) col0 * 2)
++                               : (si_vec.resize((size_t) (2 * n)), si_vec.data());
+         auto row = [&](int64_t q) { return (int32_t) (q >= pbase ? 2 + (q - pbase) : q % 2); };
+         for (int t = 0; t < n; ++t) {
+             const int64_t p = pbase + t, g0 = (p / 2) * 2;
+             si[(size_t) (2 * t)] = row(g0);
+             si[(size_t) (2 * t + 1)] = row(p >= g0 + 1 ? g0 + 1 : g0);
+         }
+-        ggml_backend_tensor_set(im.i_sidx, si.data(), (size_t) col0 * 2 * 4, si.size() * 4);
++        if (use_pin) ggml_backend_tensor_set_async(im.backend, im.i_sidx, si, (size_t) col0 * 2 * 4, (size_t) (2 * n) * 4);
++        else ggml_backend_tensor_set(im.i_sidx, si, (size_t) col0 * 2 * 4, (size_t) (2 * n) * 4);
++
++        if (aligned_slot) im.span_col_n_memo[slot_idx] = n;
+     }
+     {
+         const int64_t k = std::min<int64_t>(n, im.RAW);
+-        std::vector<int32_t> ws((size_t) k);
++        std::vector<int32_t> ws_vec;
++        int32_t * ws = use_pin ? (im.span_wslot_pin + slot_idx * (size_t) im.RAW)
++                               : (ws_vec.resize((size_t) k), ws_vec.data());
+         for (int64_t j = 0; j < k; ++j) ws[(size_t) j] = (int32_t) ((pbase + n - k + j) % im.RAW);
+-        ggml_backend_tensor_set(im.i_wslot, ws.data(), 0, ws.size() * 4);
++        if (use_pin) ggml_backend_tensor_set_async(im.backend, im.i_wslot, ws, 0, (size_t) k * 4);
++        else ggml_backend_tensor_set(im.i_wslot, ws, 0, (size_t) k * 4);
+     }
+     {
+         const int64_t k = std::min<int64_t>(n, 2);
+-        std::vector<int32_t> ss((size_t) k);
++        std::vector<int32_t> ss_vec;
++        int32_t * ss = use_pin ? (im.span_sslot_pin + slot_idx * 2)
++                               : (ss_vec.resize((size_t) k), ss_vec.data());
+         for (int64_t j = 0; j < k; ++j) ss[(size_t) j] = (int32_t) ((pbase + n - k + j) % 2);
+-        ggml_backend_tensor_set(im.i_sslot, ss.data(), 0, ss.size() * 4);
++        if (use_pin) ggml_backend_tensor_set_async(im.backend, im.i_sslot, ss, 0, (size_t) k * 4);
++        else ggml_backend_tensor_set(im.i_sslot, ss, 0, (size_t) k * 4);
+     }
+     return true;
+ }
+@@ -4214,6 +4305,162 @@ bool Ds41Dense::upload_routed(const float * routed_host, int B) {
+ 
+ float * Ds41Dense::routed_dev() { return p_->cpu || !p_->routed ? nullptr : (float *) p_->routed->data; }
+ 
++bool Ds41Dense::attn_router_spans_kv(int il, int col0, int total_n, int sb) {
++    Impl & im = *p_;
++    if (total_n <= 0) return true;
++    const bool can_async = async_spans_on() && !im.cpu && im.span_pin_buf != nullptr && (sb % kMinSpan == 0) &&
++                           !g_dprof_on && !std::getenv("STRATA_INDEXER_DUMP");
++    if (!can_async) {
++        for (int s = col0; s < col0 + total_n; s += sb)
++            if (!attn_router_span_kv(il, s, std::min(sb, col0 + total_n - s))) return false;
++        return true;
++    }
++    bool in_flight = false;
++    int64_t max_cap[3] = { 0, 0, 0 };
++    int max_m = 0;
++    for (int s = col0; s < col0 + total_n; s += sb) {
++        const int sn = std::min(sb, col0 + total_n - s);
++        int64_t w = im.span_max > 0 ? std::min<int64_t>(im.span_max, sn) : sn;
++        for (int c = s; c < s + sn; ) {
++            const int m = (int) std::min<int64_t>(w, (int64_t) s + sn - c);
++            if (!upload_span(im, c, m, true)) {
++                if (in_flight) ggml_backend_synchronize(im.backend);
++                return false;
++            }
++            if (im.ly[(size_t) il].eslot >= 0 && !engram_ready(im)) {
++                if (in_flight) ggml_backend_synchronize(im.backend);
++                return false;
++            }
++            if (in_flight && (m > max_m || im.pass_cap[0] > max_cap[0] || im.pass_cap[1] > max_cap[1] || im.pass_cap[2] > max_cap[2])) {
++                ggml_backend_synchronize(im.backend);
++                in_flight = false;
++            }
++            im.alloc_failed = false;
++            im.pf_meta.resize(ggml_tensor_overhead() * 8192 + ggml_graph_overhead_custom(8192, false));
++            ggml_init_params pk = { im.pf_meta.size(), im.pf_meta.data(), true };
++            ggml_context * gck = ggml_init(pk);
++            ggml_cgraph * gk = build_attn_kv_only(im, gck, il, m, c);
++            const bool okk = im.compute(gk, false, true);
++            ggml_free(gck);
++            if (okk) {
++                in_flight = true;
++                max_m = std::max(max_m, m);
++                for (int r = 0; r < 3; ++r) max_cap[r] = std::max(max_cap[r], im.pass_cap[r]);
++                c += m;
++                continue;
++            }
++            if (in_flight) { ggml_backend_synchronize(im.backend); in_flight = false; }
++            if (!im.alloc_failed || m <= kMinSpan) return false;
++            w = std::max(kMinSpan, (m / 2) / kMinSpan * kMinSpan);
++            im.span_max = w;
++            std::fprintf(stderr, "ds41_dense: layer %d: the graph of a %d-column span did not fit - %lld-column spans for the rest "
++                         "of this prompt\n", il, m, (long long) w);
++        }
++    }
++    if (in_flight) ggml_backend_synchronize(im.backend);
++    return true;
++}
++
++bool Ds41Dense::attn_router_spans(int il, int col0, int total_n, int sb) {
++    Impl & im = *p_;
++    if (total_n <= 0) return true;
++    const bool can_async = async_spans_on() && !im.cpu && im.host_rb_pinned && im.span_pin_buf != nullptr &&
++                           (sb % kMinSpan == 0) && !g_dprof_on && !im.o_xids && !std::getenv("STRATA_INDEXER_DUMP");
++    if (!can_async) {
++        for (int s = col0; s < col0 + total_n; s += sb)
++            if (!attn_router_span(il, s, std::min(sb, col0 + total_n - s))) return false;
++        return true;
++    }
++    bool in_flight = false;
++    int64_t max_cap[3] = { 0, 0, 0 };
++    int max_m = 0;
++    for (int s = col0; s < col0 + total_n; s += sb) {
++        const int sn = std::min(sb, col0 + total_n - s);
++        int64_t w = im.span_max > 0 ? std::min<int64_t>(im.span_max, sn) : sn;
++        for (int c = s; c < s + sn; ) {
++            const int m = (int) std::min<int64_t>(w, (int64_t) s + sn - c);
++            if (!upload_span(im, c, m, true)) {
++                if (in_flight) ggml_backend_synchronize(im.backend);
++                return false;
++            }
++            if (im.ly[(size_t) il].eslot >= 0 && !engram_ready(im)) {
++                if (in_flight) ggml_backend_synchronize(im.backend);
++                return false;
++            }
++            if (in_flight && (m > max_m || im.pass_cap[0] > max_cap[0] || im.pass_cap[1] > max_cap[1] || im.pass_cap[2] > max_cap[2])) {
++                ggml_backend_synchronize(im.backend);
++                in_flight = false;
++            }
++            im.alloc_failed = false;
++            im.pf_meta.resize(ggml_tensor_overhead() * 8192 + ggml_graph_overhead_custom(8192, false));
++            ggml_init_params p = { im.pf_meta.size(), im.pf_meta.data(), true };
++            ggml_context * gc = ggml_init(p);
++            ggml_cgraph * gf = build_attn(im, gc, il, m, c);
++            const bool ok = im.compute(gf, false, true);
++            ggml_free(gc);
++            if (ok) {
++                in_flight = true;
++                max_m = std::max(max_m, m);
++                for (int r = 0; r < 3; ++r) max_cap[r] = std::max(max_cap[r], im.pass_cap[r]);
++                c += m;
++                continue;
++            }
++            if (in_flight) { ggml_backend_synchronize(im.backend); in_flight = false; }
++            if (!im.alloc_failed || m <= kMinSpan) return false;
++            w = std::max(kMinSpan, (m / 2) / kMinSpan * kMinSpan);
++            im.span_max = w;
++            std::fprintf(stderr, "ds41_dense: layer %d: the graph of a %d-column span did not fit - %lld-column spans for the rest "
++                         "of this prompt\n", il, m, (long long) w);
++        }
++    }
++    if (!wide_prompt())
++        ggml_backend_tensor_get_async(im.backend, im.o_fn, im.host_fn.data() + (size_t) col0 * im.D, (size_t) col0 * im.D * 4, (size_t) total_n * im.D * 4);
++    ggml_backend_tensor_get_async(im.backend, im.o_ids, im.host_ids.data() + (size_t) col0 * im.NU, (size_t) col0 * im.NU * 4, (size_t) total_n * im.NU * 4);
++    ggml_backend_tensor_get_async(im.backend, im.o_wts, im.host_wts.data() + (size_t) col0 * im.NU, (size_t) col0 * im.NU * 4, (size_t) total_n * im.NU * 4);
++    ggml_backend_synchronize(im.backend);
++    return true;
++}
++
++bool Ds41Dense::finish_spans(int il, int col0, int total_n, int sb) {
++    Impl & im = *p_;
++    if (total_n <= 0) return true;
++    const bool can_async = async_spans_on() && !im.cpu && !g_dprof_on;
++    if (!can_async) {
++        for (int s = col0; s < col0 + total_n; s += sb)
++            if (!finish_span(il, s, std::min(sb, col0 + total_n - s))) return false;
++        return true;
++    }
++    if (col0 < 0 || im.S < 1 || col0 % im.S != 0 || (int64_t) col0 + total_n > im.batch) { im.err = "bad span"; return false; }
++    int fw = std::max(sb, finish_chunk_cols());
++    bool in_flight = false;
++    int max_fn = 0;
++    std::vector<uint8_t> meta(ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false));
++    for (int c = col0; c < col0 + total_n; ) {
++        const int fn = std::min(fw, col0 + total_n - c);
++        if (in_flight && fn > max_fn) {
++            ggml_backend_synchronize(im.backend);
++            in_flight = false;
++        }
++        im.alloc_failed = false;
++        ggml_init_params p = { meta.size(), meta.data(), true };
++        ggml_context * gc = ggml_init(p);
++        ggml_cgraph * gf = build_finish(im, gc, fn, c);
++        const bool ok = im.compute(gf, false, true);
++        ggml_free(gc);
++        if (ok) {
++            in_flight = true;
++            max_fn = std::max(max_fn, fn);
++            c += fn;
++            continue;
++        }
++        if (in_flight) { ggml_backend_synchronize(im.backend); in_flight = false; }
++        if (!im.alloc_failed || fn <= sb) return false;
++        fw = std::max(sb, fn / 2 / sb * sb);
++    }
++    if (in_flight) ggml_backend_synchronize(im.backend);
++    return true;
++}
++
+ bool Ds41Dense::finish_span(int il, int col0, int n) {
+     Impl & im = *p_;
+     (void) il;
+diff --git a/tools/v41/engine/ds41_dense.hpp b/tools/v41/engine/ds41_dense.hpp
+index b9da7d78..53cdd497 100644
+--- a/tools/v41/engine/ds41_dense.hpp
++++ b/tools/v41/engine/ds41_dense.hpp
+@@ -179,6 +179,8 @@ public:
+     /// `enc_replay` tokens are all that matters).  Writes no host ids/wts/fn, so batch_ids()/batch_wts()/batch_fn()
+     /// are left untouched at these columns.
+     bool attn_router_span_kv(int il, int col0, int n);
++    bool attn_router_spans_kv(int il, int col0, int total_n, int sb);
++    bool attn_router_spans(int il, int col0, int total_n, int sb);
+     /// The batch's host buffers filled by attn_router_span: ids / wts are n_used * B (token-major), fn is n_embd * B.
+     const int32_t * batch_ids() const;
+     const float * batch_wts() const;
+@@ -194,6 +196,7 @@ public:
+     /// write a layer-major batch's routed sums straight into it (run_chunk_dev) instead of upload_routed's host trip.
+     float * routed_dev();
+     bool finish_span(int il, int col0, int n);
++    bool finish_spans(int il, int col0, int total_n, int sb);
+     /// STRATA_DENSE_PROF=1: print + reset the batch dense split (build / alloc / compute / Engram / readback) - diagnostic
+     void prof_report(const char * tag);
+     /// STRATA_EMBD_PROF=1: print + reset the embedding row reads since the last report - diagnostic
+diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
+index a3ccfe21..33dae039 100644
+--- a/tools/v41/engine/ds41_generate.cpp
++++ b/tools/v41/engine/ds41_generate.cpp
+@@ -2087,15 +2087,9 @@ int main(int argc, char ** argv) {
+                     // a phase-A position would leave past layer 20)
+                     const int d0 = (cut > 0 && l >= CL) ? cut : 0;
+                     if (cut > 0 && l == CL) {
+-                        for (int s = 0; s < cut; s += SB) {
+-                            const int sn = std::min(SB, cut - s);
+-                            if (!cur_dense->attn_router_span_kv(l, s, sn)) { ferr = cur_dense->last_error(); return false; }
+-                        }
+-                    }
+-                    for (int s = d0; s < B; s += SB) {   // sub-batches in order: the layer's KV state advances as today
+-                        const int sn = std::min(SB, B - s);
+-                        if (!cur_dense->attn_router_span(l, s, sn)) { ferr = cur_dense->last_error(); return false; }
++                        if (!cur_dense->attn_router_spans_kv(l, 0, cut, SB)) { ferr = cur_dense->last_error(); return false; }
+                     }
++                    if (!cur_dense->attn_router_spans(l, d0, B - d0, SB)) { ferr = cur_dense->last_error(); return false; }
+                     const double t1 = now_ms();
+                     fd_dense += t1 - t0;
+                     // GPU: the tier writes the routed sums straight into the dense half's routed tensor (no 2 x n*D*4
+@@ -2136,10 +2130,7 @@ int main(int argc, char ** argv) {
+                     t0 = now_ms();
+                     fd_tier += t0 - t1;
+                     if (!rdev && !cur_dense->upload_routed(brouted.data(), B)) { ferr = cur_dense->last_error(); return false; }
+-                    for (int s = d0; s < B; s += SB) {
+-                        const int sn = std::min(SB, B - s);
+-                        if (!cur_dense->finish_span(l, s, sn)) { ferr = cur_dense->last_error(); return false; }
+-                    }
++                    if (!cur_dense->finish_spans(l, d0, B - d0, SB)) { ferr = cur_dense->last_error(); return false; }
+                     // serve DSpark seed (bcap_n > 0): the main_hidden rows of the batch's last bcap_n tokens - pass_v's
+                     // HC-mean of the state leaving dm_layers[j] - read here, so the tail need not re-run as passes
+                     if (bcap_n > 0 && c0 + B == n) {
+-- 
+2.53.0
+

@@ -1,0 +1,211 @@
+# === SECTION 1: ENGLISH TECHNICAL PROSE (Systems & ML Architecture) ===
+
+Modern large language model inference is governed by an asymmetric roofline across prefill and autoregressive decode. During prefill, the engine processes hundreds or thousands of tokens in parallel, turning attention projections and feed-forward layers into compute-bound matrix multiplications whose throughput scales closely with tensor core FLOPs. Once the model enters decode, however, batch sizes collapse toward one token per active request, and execution becomes sharply memory-bandwidth-bound. Every forward pass must stream billions of weights out of DRAM or HBM only to multiply them against a single activation vector.
+
+Sparse Mixture-of-Experts (MoE) architectures amplify this tension while creating a compelling systems opportunity. A 600B-parameter model might activate fewer than 32B parameters per token, meaning that over ninety percent of routed expert weights sit idle during any individual token step. Keeping every parameter resident in high-bandwidth GPU memory is often infeasible on single-workstation hardware. Instead, hybrid engines partition model state across three storage tiers: a hot VRAM expert cache, a pinned host-RAM arena, and an NVMe-backed file tier. Because routed expert selection exhibits strong temporal and contextual locality within a prompt or conversation, an LRU-managed VRAM cache combined with asynchronous PCIe DMA prefetching can serve the majority of hits from local GPU memory while overlapping cold transfers with dense attention and shared-expert compute.
+
+Two subtleties dominate real-world quality under extreme quantization and tiered routing. First, ultra-low-bit quantization schemes such as 2.0 bpw vector/grid quantization introduce tiny logit perturbations that rarely affect confident tokens but frequently flip near-tie decisions in arithmetic, multi-step logic, and exact API syntax. Over a long chain of thought, a single flipped branch can derail an entire derivation or trigger repetitive sampling loops. Second, hardware-aware routing biases that penalize non-resident file-tier experts improve decode latency by suppressing expensive PCIe stalls, yet they deliberately alter the model's learned gating distribution. Separating exact-routing evaluation (`route_bias=0`) from accelerated serving modes is therefore essential whenever comparing checkpoints, LoRA merges, or quantization recipes.
+
+Key-value cache management adds another layer of complexity for long-context workloads. Multi-head latent attention compresses keys and values into a lower-dimensional latent vector before caching, drastically reducing footprint per token compared with classical multi-head attention. Even with latent compression, prefix caching must account for sliding-window ring buffers, compressor state boundaries, and eviction alignment so that resuming a multi-turn session yields numerically identical logits to a fresh prefill. In practice, verifying determinism via bit-exact greedy checksums over synthetic needle-in-a-haystack prompts catches subtle cache-reuse regressions far earlier than end-to-end throughput benchmarks alone.
+
+Distributed systems face analogous trade-offs between tail latency, availability, and strict consistency. Under the FLP impossibility result, no deterministic asynchronous consensus protocol can guarantee both safety and liveness in the presence of even a single unannounced crash failure. Practical protocols such as Raft and Multi-Paxos circumvent this limitation by relying on partial synchrony and randomized election timeouts to achieve liveness once network delays stabilize. While a single stable leader simplifies replication and log compaction, it concentrates read/write traffic in one geographic region, imposing unavoidable cross-continent round-trip latency on remote clients. Leaderless designs like EPaxos reduce commit latency to one round trip for non-conflicting commands by tracking dependency graphs across replicas, at the cost of a two-round-trip slow path and complex recovery logic whenever concurrent writes interfere.
+
+# === SECTION 2: JAPANESE TECHNICAL PROSE (日本語技術解説・推論最適化と一貫性) ===
+
+大規模言語モデル（LLM）の量子化モデルや異なるファインチューニング版を客観的に比較する場合、単一のベンチマークスコアや主観的な会話印象だけでは微細な品質劣化を見逃しやすい。特に 2.0 bpw 前後の極端な低ビット量子化では、日常会話の流暢さが保たれていても、多段階の数学的推論、厳密な境界条件を伴うアルゴリズム実装、あるいは長文思考（Chain-of-Thought）中の言語維持と反復抑止において顕著な差が生じる。そのため、完全一致採点（Exact Match）による推論課題、サブプロセスでの自動単体テストによるコード生成課題、過剰拒否（Over-Refusal）を検出する境界プロンプト群、そして日本語長文の思考過程における言語ドリフト・n-gram 反復率チェックという多軸の評価スイートを組み合わせることが重要になる。
+
+さらに、モデル重みそのものの差をデコーディングの確率変動から切り離して測定する指標として、固定評価コーパスに対するパープレキシティ（Perplexity: PPL）および基準モデルとの KL ダイバージェンス（Kullback-Leibler Divergence）が極めて有効である。同一のトークン列に対する全語彙ロジット分布を直接比較することで、Top-1 トークンの一致率だけでなく、確率分布の裾野がどれだけ歪んだかを p99 KL や最大 KL によって定量化できる。例えば、検閲解除（Uncensored）のための方向ベクトル除去や LoRA マージを適用した際、日本語技術文書やソースコードにおける PPL 上昇と KL 増加が許容範囲に収まっているかを確認すれば、目的とした振る舞い改善と引き換えに基礎能力が損なわれていないかを短時間で検証できる。
+
+推論エンジンのレイテンシ最適化においても、厳密ルーティング（Exact Routing）と近似ルーティングの切り分けは欠かせない。MoE（Mixture-of-Experts）モデルでは、VRAM キャッシュ外にあるエキスパートへ負のルーティングバイアスを加えることで、PCIe や NVMe からの転送待ちを減らしデコード速度を大きく引き上げられる。しかし、品質比較の実験でバイアスが有効なままだと、量子化品質の差なのかキャッシュ常駐率とバイアス介入の差なのかが判別できなくなる。したがって、すべての品質・PPL・KL 測定では `route_bias = 0.0` かつ `route_bias_file = 0.0` に固定し、決定論的設定（`temperature = 0`）の下で再現性を担保する必要がある。
+
+メモリ階層の観点からは、KV キャッシュの圧縮と再利用設計がスループットに直結する。長いシステムプロンプトや複数ターンの会話履歴を再利用する Prefix Caching は、プリフィル計算量を劇的に削減できる一方、量子化された KV 状態やスライディングウィンドウのリングバッファ境界において微小な数値誤差を生むことがある。エンジン改修の前後で同一入力に対する SHA-256 チェックサムが一致するかどうかを検証する回帰テストを常設しておけば、最適化パッチが推論の正確性を静かに破壊するリスクを最小化できる。
+
+また、分散合意とハードウェア障害耐性の設計は、ローカル推論クラスタや高信頼データ基盤においても共通の原則に基づいている。過半数クォーラムを維持できない少数派パーティションでは書き込みを拒否し、スプリットブレインを構造的に防止する。一方、リーダレス合意や投機的実行のような楽観的最適化では、競合や予測外れが発生した際のロールバック手順と最悪時レイテンシ（p99）の制御がシステム全体の安定性を決定づける。性能指標は平均値だけでなく、分散・末尾遅延・再現性・障害時の安全な縮退動作を含めて総合的に評価しなければならない。
+
+# === SECTION 3: RUST SOURCE CODE (Lock-free Ring Buffer & Async Metrics) ===
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+
+/// Bounded single-producer single-consumer (SPSC) wait-free ring buffer.
+pub struct SpscRing<T> {
+    cap: usize,
+    mask: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    slots: Box<[UnsafeCell<MaybeUninit<T>>]>,
+}
+
+unsafe impl<T: Send> Send for SpscRing<T> {}
+unsafe impl<T: Send> Sync for SpscRing<T> {}
+
+impl<T> SpscRing<T> {
+    pub fn with_capacity(requested: usize) -> Self {
+        let cap = requested.max(2).next_power_of_two();
+        let mut v = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            v.push(UnsafeCell::new(MaybeUninit::uninit()));
+        }
+        Self {
+            cap,
+            mask: cap - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            slots: v.into_boxed_slice(),
+        }
+    }
+
+    pub fn try_push(&self, item: T) -> Result<(), T> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= self.cap {
+            return Err(item);
+        }
+        let idx = tail & self.mask;
+        unsafe {
+            (*self.slots[idx].get()).write(item);
+        }
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Ok(())
+    }
+
+    pub fn try_pop(&self) -> Option<T> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let idx = head & self.mask;
+        let item = unsafe { (*self.slots[idx].get()).assume_init_read() };
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        Some(item)
+    }
+}
+
+impl<T> Drop for SpscRing<T> {
+    fn drop(&mut self) {
+        while self.try_pop().is_some() {}
+    }
+}
+```
+
+# === SECTION 4: PYTHON SOURCE CODE (LRUCache & Numerical Stability) ===
+
+```python
+from collections import OrderedDict
+from dataclasses import dataclass
+from fractions import Fraction
+import math
+from typing import Generic, Optional, TypeVar
+
+K = TypeVar("K")
+V = TypeVar("V")
+
+
+@dataclass(slots=True)
+class CacheStats:
+    hits: int = 0
+    misses: int = 0
+    evictions: int = 0
+
+
+class BoundedLRUCache(Generic[K, V]):
+    """Fixed-capacity LRU cache with O(1) lookup, insertion, and eviction."""
+
+    def __init__(self, capacity: int) -> None:
+        if capacity < 0:
+            raise ValueError("capacity must be non-negative")
+        self._capacity = capacity
+        self._data: OrderedDict[K, V] = OrderedDict()
+        self.stats = CacheStats()
+
+    def get(self, key: K, default: Optional[V] = None) -> Optional[V]:
+        if key not in self._data:
+            self.stats.misses += 1
+            return default
+        self._data.move_to_end(key)
+        self.stats.hits += 1
+        return self._data[key]
+
+    def put(self, key: K, value: V) -> None:
+        if self._capacity == 0:
+            return
+        if key in self._data:
+            self._data.move_to_end(key)
+            self._data[key] = value
+            return
+        while len(self._data) >= self._capacity:
+            self._data.popitem(last=False)
+            self.stats.evictions += 1
+        self._data[key] = value
+
+
+def compute_exact_kl(logits_p: list[float], logits_q: list[float]) -> tuple[float, float]:
+    """Return (KL(P || Q), cross_entropy(P, Q)) computed stably in float64."""
+    if len(logits_p) != len(logits_q) or not logits_p:
+        raise ValueError("logit vectors must be non-empty and equal length")
+    mp = max(logits_p)
+    mq = max(logits_q)
+    zp = math.log(math.fsum(math.exp(x - mp) for x in logits_p))
+    zq = math.log(math.fsum(math.exp(x - mq) for x in logits_q))
+    kl = 0.0
+    ce = 0.0
+    for xp, xq in zip(logits_p, logits_q):
+        lp = (xp - mp) - zp
+        lq = (xq - mq) - zq
+        p = math.exp(lp)
+        kl += p * (lp - lq)
+        ce -= p * lq
+    return kl, ce
+```
+
+# === SECTION 5: C++ SOURCE CODE (Quantized Dot Product & Top-K Selection) ===
+
+```cpp
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+struct Candidate {
+    int32_t id;
+    float score;
+};
+
+// Computes stable log-softmax NLL for a single vocabulary row.
+double row_nll_from_logits(const float* logits, int32_t n_vocab, int32_t target_id) {
+    if (!logits || n_vocab <= 0 || target_id < 0 || target_id >= n_vocab) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    float row_max = logits[0];
+    for (int32_t i = 1; i < n_vocab; ++i) {
+        if (logits[i] > row_max) row_max = logits[i];
+    }
+    double sum_exp = 0.0;
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        sum_exp += std::exp(static_cast<double>(logits[i] - row_max));
+    }
+    const double log_z = static_cast<double>(row_max) + std::log(sum_exp);
+    return log_z - static_cast<double>(logits[target_id]);
+}
+
+// Partial sort selecting top-k experts with deterministic index tie-breaking.
+std::vector<Candidate> select_topk_experts(const float* router_logits, int32_t n_experts, int32_t k) {
+    std::vector<Candidate> out;
+    out.reserve(n_experts);
+    for (int32_t i = 0; i < n_experts; ++i) {
+        out.push_back(Candidate{i, router_logits[i]});
+    }
+    const int32_t keep = std::max<int32_t>(0, std::min<int32_t>(k, n_experts));
+    std::partial_sort(
+        out.begin(), out.begin() + keep, out.end(),
+        [](const Candidate& a, const Candidate& b) {
+            return (a.score > b.score) || (a.score == b.score && a.id < b.id);
+        });
+    out.resize(keep);
+    return out;
+}
+```

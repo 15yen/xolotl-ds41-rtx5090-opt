@@ -1,0 +1,4 @@
+base_repo: https://github.com/ggml-org/llama.cpp.git
+base_commit: 6050b467c07a95c7b87debd4ddac2f8ba8d9b807
+cumulative_patch: patches/llama.cpp-6050b467-full.patch
+restore_command: git -C third_party/llama.cpp checkout -f 6050b467c07a95c7b87debd4ddac2f8ba8d9b807 && git -C third_party/llama.cpp clean -fd && git -C third_party/llama.cpp apply ../../patches/llama.cpp-6050b467-full.patch

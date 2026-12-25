@@ -1,0 +1,550 @@
+From 9b6dc0227929b1f43af9a99b64961198e0771599 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Sat, 19 Dec 2026 19:56:52 +0900
+Subject: [PATCH 5/7] opt(decode): fast async DSpark, zero-sync pass_v taps,
+ cached logits, and per-regime DraftPolicy
+
+- STRATA_DSPARK_FAST=1: per-(k,mode) gallocr + CUDA Graph uid, single-sync async pinned I/O, shared_embd
+- STRATA_TAP_ASYNC=1: zero-sync async pinned x_state tap readbacks (queue_tap_read / finish_taps)
+- STRATA_HEAD_CACHE=1: cache build_head per nrows in allo_dec with async pinned logits readback
+- Pack multi-token begin() inputs + synchronous Engram rows into one cudaMemcpyBatchAsync
+- Isolate DraftPolicy across default/fast/exact routing regimes and call set_context(P + 1)
+---
+ tools/v41/engine/ds41_dense.cpp    | 111 +++++++++++++++++++-
+ tools/v41/engine/ds41_dense.hpp    |   5 +
+ tools/v41/engine/ds41_dspark.cpp   | 156 +++++++++++++++++++++++++++--
+ tools/v41/engine/ds41_dspark.hpp   |   2 +
+ tools/v41/engine/ds41_generate.cpp |  26 ++++-
+ 5 files changed, 283 insertions(+), 17 deletions(-)
+
+diff --git a/tools/v41/engine/ds41_dense.cpp b/tools/v41/engine/ds41_dense.cpp
+index c648ca0c..15e0550c 100644
+--- a/tools/v41/engine/ds41_dense.cpp
++++ b/tools/v41/engine/ds41_dense.cpp
+@@ -373,6 +373,10 @@ struct Ds41Dense::Impl {
+     size_t span_pin_slots = 0;
+     std::vector<void *> cuda_reg_ptrs;
+     bool host_rb_pinned = false;
++    float * tap_pin_buf = nullptr;
++    float * logits_pin_buf = nullptr;
++    mutable uint32_t tap_queued_mask = 0;
++    int tap_queued_n = 0;
+     // STRATA_INPUT_PACK: a single-token pass's inputs as one batched copy (upload_inputs / flush_pack)
+     std::vector<uint8_t> pack_host;
+     std::vector<void *> pack_dst;
+@@ -565,6 +569,8 @@ struct Ds41Dense::Impl {
+         for (void * p : cuda_reg_ptrs) (void) cudaHostUnregister(p);
+         cuda_reg_ptrs.clear();
+         if (span_pin_buf) { (void) cudaFreeHost(span_pin_buf); span_pin_buf = nullptr; }
++        if (tap_pin_buf) { (void) cudaFreeHost(tap_pin_buf); tap_pin_buf = nullptr; }
++        if (logits_pin_buf) { (void) cudaFreeHost(logits_pin_buf); logits_pin_buf = nullptr; }
+ #endif
+         if (lp.buf) ggml_backend_buffer_free(lp.buf);
+         if (lp.ctx) ggml_free(lp.ctx);
+@@ -2604,7 +2610,7 @@ static ggml_cgraph * pass_graph(Ds41Dense::Impl & im, const Ds41Dense::Impl::GKe
+     const size_t need = ggml_tensor_overhead() * 8192 * 2 + ggml_graph_overhead_custom(8192, false);
+     if (!im.gctx_m || ggml_get_mem_size(im.gctx_m) - ggml_used_mem(im.gctx_m) < need) {
+         if (im.gctx_m) {
+-            if (shexp_late_on() && im.backend) ggml_backend_synchronize(im.backend);   // no queued graph still reads it
++            if ((shexp_late_on() || dense_async()) && im.backend) ggml_backend_synchronize(im.backend);   // no queued graph still reads it
+             for (const auto & kv : im.mgraphs) im.allo_dec.graph_epoch.erase(kv.second);
+             std::fprintf(stderr, "ds41_dense: pass graph cache full (%zu graphs) - dropped\n", im.mgraphs.size());
+             im.mgraphs.clear();
+@@ -2977,7 +2983,7 @@ bool Ds41Dense::set_columns(int nc) {
+ void Ds41Dense::Impl::reset_graphs() {
+     drop_ahead();
+     Impl & im = *this;
+-    if (shexp_late_on() && im.backend) ggml_backend_synchronize(im.backend);   // STRATA_DS41_SHEXP_LATE: nothing queued
++    if ((shexp_late_on() || dense_async()) && im.backend) ggml_backend_synchronize(im.backend);   // nothing queued
+     im.graphs.clear();
+     for (const auto & kv : im.mgraphs) im.allo_dec.graph_epoch.erase(kv.second);
+     im.mgraphs.clear();
+@@ -3488,6 +3494,24 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
+         }
+ #endif
+     }
++#ifdef DS41_HAVE_CUDA
++    if (!im.cpu) {
++        if (!cfg.head_only) {
++            const size_t tap_floats = 3 * (size_t) Ds41Dense::kMaxRows * (size_t) im.HC * (size_t) im.D;
++            if (cudaMallocHost((void **) &im.tap_pin_buf, tap_floats * sizeof(float)) != cudaSuccess) {
++                (void) cudaGetLastError();
++                im.tap_pin_buf = nullptr;
++            }
++        }
++        if (owns_head() && im.g.vocab > 0) {
++            const size_t lg_floats = (size_t) Ds41Dense::kMaxRows * (size_t) im.g.vocab;
++            if (cudaMallocHost((void **) &im.logits_pin_buf, lg_floats * sizeof(float)) != cudaSuccess) {
++                (void) cudaGetLastError();
++                im.logits_pin_buf = nullptr;
++            }
++        }
++    }
++#endif
+     return true;
+ }
+ 
+@@ -3826,7 +3850,6 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
+         put(im.i_sidx, si.data(), si.size() * 4);
+         put(im.i_sslot, ss.data(), ss.size() * 4);
+     }
+-    if (pk && !flush_pack(im)) return false;
+     // Engram rows: hash the whole pass now and START the (dedup/sort/coalesce) reads; they are waited - and the rows
+     // moved to the state tensor - by the first Engram layer's span (engram_ready), so the disk read overlaps the
+     // embeddings upload, the init graph and the layers below it.  A tiny batch (decode) still runs on the caller.
+@@ -3851,12 +3874,13 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
+                 if (++eng_n % 64 == 0) std::fprintf(stderr, "engram decode reads: %.3f ms/call over %ld calls\n", eng_ms / eng_n, eng_n);
+             }
+             for (size_t e = 0; e < im.eng_rows.size() && e < 2; ++e)
+-                ggml_backend_tensor_set(im.i_eng[e], im.eng_rows[e].data(), 0, im.eng_rows[e].size() * 4);
++                put(im.i_eng[e], im.eng_rows[e].data(), im.eng_rows[e].size() * 4);
+         } else if (!ahead_hit) {
+             im.eng_batch = im.engram.start(pos0, n, im.eng_rows, im.err);
+             if (!im.eng_batch) return false;
+         }
+     }
++    if (pk && !flush_pack(im)) return false;
+     return true;
+ }
+ 
+@@ -3878,7 +3902,9 @@ bool Ds41Dense::begin(const int * tids, int n, int pos0) {
+     im.pos0 = pos0;
+     im.n = n;
+     im.rows_mode = false;
+-    if (!im.upload_inputs(tids, n, pos0, n == 1)) return false;
++    im.tap_queued_mask = 0;
++    im.tap_queued_n = n;
++    if (!im.upload_inputs(tids, n, pos0, n <= Ds41Dense::kMaxRows)) return false;
+     span_pass_caps(im, pos0, n, im.pass_cap);
+     // embeddings -> state
+     ggml_context * gc = nullptr;
+@@ -4903,6 +4929,33 @@ bool Ds41Dense::logits(int row0, int nrows, float * out) {
+     if (!owns_head()) { p_->err = "logits on a stage without the head"; return false; }
+     Impl & im = *p_;
+     if (row0 < 0 || nrows < 1 || row0 + nrows > im.n) { im.err = "bad logits rows"; return false; }
++    if (!tail_flush(im)) return false;
++    static const bool head_cache = !(std::getenv("STRATA_HEAD_CACHE") && std::getenv("STRATA_HEAD_CACHE")[0] == '0');
++    const bool can_cache = head_cache && row0 == 0 && nrows >= 1 && nrows <= Ds41Dense::kMaxRows &&
++                           (nrows == 1 || pass_graphs_on(nrows));
++    if (can_cache) {
++        const Impl::GKey key { -1, 14, 0, nrows };
++        auto it = im.graphs.find(key);
++        if (it == im.graphs.end()) {
++            if (!im.gctx_room()) im.reset_graphs();
++            ggml_tensor * lg = nullptr;
++            ggml_cgraph * gf = build_head(im, im.gctx, 0, nrows, &lg);
++            it = im.graphs.emplace(key, gf).first;
++            im.logits_out[nrows] = lg;
++        }
++        ggml_tensor * lg = im.logits_out[nrows];
++        const size_t bytes = (size_t) nrows * (size_t) im.g.vocab * sizeof(float);
++        if (!im.cpu && dense_async() && im.logits_pin_buf != nullptr) {
++            if (!im.compute(it->second, true, true)) return false;
++            ggml_backend_tensor_get_async(im.backend, lg, im.logits_pin_buf, 0, bytes);
++            ggml_backend_synchronize(im.backend);
++            std::memcpy(out, im.logits_pin_buf, bytes);
++            return true;
++        }
++        if (!im.compute(it->second, true, false)) return false;
++        ggml_backend_tensor_get(lg, out, 0, bytes);
++        return true;
++    }
+     std::vector<uint8_t> meta(ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false));
+     ggml_init_params p = { meta.size(), meta.data(), true };
+     ggml_context * gc = ggml_init(p);
+@@ -4914,6 +4967,54 @@ bool Ds41Dense::logits(int row0, int nrows, float * out) {
+     return ok;
+ }
+ 
++bool Ds41Dense::queue_tap_read(int tap_slot) {
++    Impl & im = *p_;
++#ifdef DS41_HAVE_CUDA
++    static const bool on = !(std::getenv("STRATA_TAP_ASYNC") && std::getenv("STRATA_TAP_ASYNC")[0] == '0');
++    if (!on || im.cpu || !im.tap_pin_buf || tap_slot < 0 || tap_slot >= 3 || im.n < 1 || im.n > Ds41Dense::kMaxRows)
++        return false;
++    if (!tail_flush(im)) return false;
++    const size_t slot_stride = (size_t) Ds41Dense::kMaxRows * (size_t) im.HC * (size_t) im.D;
++    float * dst = im.tap_pin_buf + (size_t) tap_slot * slot_stride;
++    const size_t bytes = (size_t) (im.D * im.HC * im.n) * sizeof(float);
++    ggml_backend_tensor_get_async(im.backend, im.x_state, dst, 0, bytes);
++    im.tap_queued_mask |= (1u << (unsigned) tap_slot);
++    im.tap_queued_n = (int) im.n;
++    return true;
++#else
++    (void) im;
++    (void) tap_slot;
++    return false;
++#endif
++}
++
++void Ds41Dense::finish_taps(float * vh_out, int m) const {
++    const Impl & im = *p_;
++    if (!vh_out || !im.tap_pin_buf || im.tap_queued_mask == 0 || m < 1) {
++        im.tap_queued_mask = 0;
++        return;
++    }
++    const int n = std::min(m, im.tap_queued_n);
++    const size_t HC = (size_t) im.HC;
++    const int64_t D = im.D;
++    const size_t slot_stride = (size_t) Ds41Dense::kMaxRows * HC * (size_t) D;
++    for (int j = 0; j < 3; ++j) {
++        if (!(im.tap_queued_mask & (1u << (unsigned) j))) continue;
++        const float * vx = im.tap_pin_buf + (size_t) j * slot_stride;
++        for (int t = 0; t < n; ++t)
++            for (size_t h = 0; h < HC; ++h) {
++                const float * xs = vx + ((size_t) t * HC + h) * (size_t) D;
++                float * dst = vh_out + (size_t) t * 3 * (size_t) D + (size_t) j * (size_t) D;
++                for (int64_t d = 0; d < D; ++d) dst[d] += xs[d] / (float) HC;
++            }
++    }
++    im.tap_queued_mask = 0;
++}
++
++const uint8_t * Ds41Dense::embd_data() const {
++    return p_->embd;
++}
++
+ bool Ds41Dense::read_state(std::vector<float> & x, std::vector<float> & pre) {
+     Impl & im = *p_;
+     x.resize((size_t) (im.D * im.HC * im.n));
+diff --git a/tools/v41/engine/ds41_dense.hpp b/tools/v41/engine/ds41_dense.hpp
+index 53cdd497..1ecfd64e 100644
+--- a/tools/v41/engine/ds41_dense.hpp
++++ b/tools/v41/engine/ds41_dense.hpp
+@@ -357,6 +357,11 @@ public:
+     void pool_regions(bool snap, std::vector<PoolRegion> & streams, std::vector<PoolRegion> & regions) const;
+     /// Debug / gate taps: the hc state after the last finish (n * hc * n_embd floats, token-major) and the pre mix.
+     bool read_state(std::vector<float> & x, std::vector<float> & pre);
++    /// Queue an async D2H read of x_state (n <= kMaxRows) into pinned tap slot [0..2] without stream sync; finish_taps()
++    /// computes the HC-mean after logits() synchronizes the stream.
++    bool queue_tap_read(int tap_slot);
++    void finish_taps(float * vh_out, int m) const;
++    const uint8_t * embd_data() const;
+     /// The hc state of state columns [c0, c0 + n) (token-major, n * hc * n_embd floats) - a layer-major batch's columns
+     /// after finish_span (the serve DSpark seed reads its main_hidden there instead of re-running the tail as passes).
+     bool read_state_cols(int c0, int n, std::vector<float> & x);
+diff --git a/tools/v41/engine/ds41_dspark.cpp b/tools/v41/engine/ds41_dspark.cpp
+index 73f5f632..de910887 100644
+--- a/tools/v41/engine/ds41_dspark.cpp
++++ b/tools/v41/engine/ds41_dspark.cpp
+@@ -8,6 +8,8 @@
+ #include "ds41_ops.hpp"
+ 
+ #include "ggml-alloc.h"
++#include "ggml-cpu.h"
++#include "../src/ggml-impl.h"
+ 
+ #ifdef STRATA_ENABLE_CUDA
+ #include <cuda_runtime.h>
+@@ -59,10 +61,21 @@ struct Ds41DSpark::Impl {
+     std::mt19937_64 srng;
+     std::vector<float> gpool;          // host Gumbel pool; each draft step uploads a window at a random offset
+     std::vector<int> filled;           // ring slot -> position held (-1 empty)
+-    // graphs (one per (k, draft?) shape), one allocator
++    // graphs (one per (k, draft?) shape), with optional per-shape gallocr + pinned host I/O buffer
+     ggml_gallocr_t ga = nullptr;
+-    struct G { ggml_context * c = nullptr; ggml_cgraph * gf = nullptr; std::vector<ggml_tensor *> ids, conf, rids, q; };
++    struct G {
++        ggml_context * c = nullptr;
++        ggml_cgraph * gf = nullptr;
++        ggml_gallocr_t ga = nullptr;
++        bool allocated = false;
++        std::vector<ggml_tensor *> ids, conf, rids, q;
++    };
+     G * last_draft = nullptr;          ///< the last draft step's graph when it sampled (its q outputs stay valid until the next step)
++    ggml_backend_buffer_t pin_buf = nullptr;
++    float * h_main = nullptr, * h_emb = nullptr, * h_mask = nullptr, * h_invt = nullptr;
++    float * h_gum = nullptr, * h_conf = nullptr, * h_q = nullptr;
++    int32_t * h_mpos = nullptr, * h_mslot = nullptr, * h_bpos = nullptr, * h_bonus = nullptr, * h_ids = nullptr;
++    mutable uint32_t q_ready_mask = 0;
+     // STRATA_DSPARK_COUNT=<file>: every block's routed-expert picks are counted (draft AND feed graphs) and written at
+     // exit as 3 lines of NE counts - the input of STRATA_DSPARK_KEEP.
+     std::vector<std::vector<int64_t>> counts;
+@@ -92,8 +105,12 @@ struct Ds41DSpark::Impl {
+     ~Impl() {
+         if (stash_th.joinable()) stash_th.join();
+         write_counts();
+-        for (auto & kv : graphs) ggml_free(kv.second.c);
++        for (auto & kv : graphs) {
++            if (kv.second.ga) ggml_gallocr_free(kv.second.ga);
++            ggml_free(kv.second.c);
++        }
+         if (ga) ggml_gallocr_free(ga);
++        if (pin_buf) ggml_backend_buffer_free(pin_buf);
+         if (sbuf) ggml_backend_buffer_free(sbuf);
+         if (sctx) ggml_free(sctx);
+         if (wbuf) ggml_backend_buffer_free(wbuf);
+@@ -126,6 +143,17 @@ bool Ds41DSpark::draft_q(int i, std::vector<float> & q) const {
+     const Impl & im = *p_;
+     if (!im.last_draft || i < 0 || i >= (int) im.last_draft->q.size()) return false;
+     q.resize((size_t) im.V);
++    if (im.h_q && i < 32) {
++        const uint32_t bit = 1u << (unsigned) i;
++        if (!(im.q_ready_mask & bit)) {
++            ggml_backend_tensor_get_async(im.be, im.last_draft->q[(size_t) i], im.h_q + (size_t) i * (size_t) im.V, 0,
++                                          (size_t) im.V * 4);
++            ggml_backend_synchronize(im.be);
++            im.q_ready_mask |= bit;
++        }
++        std::memcpy(q.data(), im.h_q + (size_t) i * (size_t) im.V, (size_t) im.V * 4);
++        return true;
++    }
+     ggml_backend_tensor_get(im.last_draft->q[(size_t) i], q.data(), 0, q.size() * 4);
+     return true;
+ }
+@@ -367,7 +395,7 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+     }
+     size_t se = 0;
+     main->find("token_embd.weight", &se);
+-    embd = main->shard(se).tensor_data(*te);
++    embd = cfg.shared_embd ? cfg.shared_embd : main->shard(se).tensor_data(*te);
+     return true;
+ }
+ 
+@@ -412,6 +440,46 @@ bool Ds41DSpark::init(const Ds41DSparkConfig & cfg, std::string & err) {
+     for (int64_t t = 0; t < im.BS; ++t) pre[(size_t) (t * im.HC)] = 1.0f;
+     ggml_backend_tensor_set(im.i_pre, pre.data(), 0, pre.size() * 4);
+     im.ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.be));
++    static const bool dspark_fast = !(std::getenv("STRATA_DSPARK_FAST") && std::getenv("STRATA_DSPARK_FAST")[0] == '0');
++    if (dspark_fast && !ggml_backend_is_cpu(im.be)) {
++        ggml_backend_buffer_type_t hbuft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(im.be));
++        if (hbuft) {
++            auto up = [](size_t b) { return (b + 255) & ~(size_t) 255; };
++            const size_t o_main = 0;
++            const size_t o_emb  = o_main + up((size_t) (3 * im.D * im.KM) * 4);
++            const size_t o_mask = o_emb  + up((size_t) (im.D * im.BS) * 4);
++            const size_t o_gum  = o_mask + up((size_t) (MP * im.BS) * 4);
++            const size_t o_q    = o_gum  + up((size_t) (im.V * im.BS) * 4);
++            const size_t o_conf = o_q    + up((size_t) (im.V * im.BS) * 4);
++            const size_t o_invt = o_conf + up((size_t) im.BS * 4);
++            const size_t o_mpos = o_invt + 256;
++            const size_t o_mslt = o_mpos + up((size_t) im.KM * 4);
++            const size_t o_bpos = o_mslt + up((size_t) im.KM * 4);
++            const size_t o_bon  = o_bpos + up((size_t) im.BS * 4);
++            const size_t o_ids  = o_bon  + 256;
++            const size_t total  = o_ids  + up((size_t) im.BS * 4);
++            im.pin_buf = ggml_backend_buft_alloc_buffer(hbuft, total);
++            if (im.pin_buf && ggml_backend_buffer_get_type(im.pin_buf) != hbuft) {
++                ggml_backend_buffer_free(im.pin_buf);
++                im.pin_buf = nullptr;
++            }
++            if (im.pin_buf) {
++                char * b = (char *) ggml_backend_buffer_get_base(im.pin_buf);
++                im.h_main  = (float *)   (b + o_main);
++                im.h_emb   = (float *)   (b + o_emb);
++                im.h_mask  = (float *)   (b + o_mask);
++                im.h_gum   = (float *)   (b + o_gum);
++                im.h_q     = (float *)   (b + o_q);
++                im.h_conf  = (float *)   (b + o_conf);
++                im.h_invt  = (float *)   (b + o_invt);
++                im.h_mpos  = (int32_t *) (b + o_mpos);
++                im.h_mslot = (int32_t *) (b + o_mslt);
++                im.h_bpos  = (int32_t *) (b + o_bpos);
++                im.h_bonus = (int32_t *) (b + o_bon);
++                im.h_ids   = (int32_t *) (b + o_ids);
++            }
++        }
++    }
+     reset();
+     return true;
+ }
+@@ -585,12 +653,87 @@ bool Ds41DSpark::step(const float * mh, const int * pos, int k, int bonus, int *
+     struct DevBack { int d; ~DevBack() { if (d >= 0) cudaSetDevice(d); } } dev_back{prev_dev};
+ #endif
+     const auto t0 = std::chrono::steady_clock::now();
++    static const bool dspark_fast = !(std::getenv("STRATA_DSPARK_FAST") && std::getenv("STRATA_DSPARK_FAST")[0] == '0');
++    const bool draft = bonus >= 0;
++    const int mode = draft ? (im.samp_t > 0.0f ? 2 : 1) : 0;
++    Impl::G & gr = im.graph(k, mode);
++    im.last_draft = mode == 2 ? &gr : nullptr;
++    im.q_ready_mask = 0;
++
++    if (dspark_fast && im.pin_buf && gr.rids.empty()) {
++        std::memcpy(im.h_main, mh, (size_t) k * (size_t) (3 * im.D) * 4);
++        for (int i = 0; i < k; ++i) {
++            im.h_mpos[i] = pos[i];
++            im.h_mslot[i] = pos[i] % (int) WIN;
++            im.filled[(size_t) im.h_mslot[i]] = pos[i];
++        }
++        ggml_backend_tensor_set_async(im.be, im.i_main, im.h_main, 0, (size_t) k * (size_t) (3 * im.D) * 4);
++        ggml_backend_tensor_set_async(im.be, im.i_mpos, im.h_mpos, 0, (size_t) k * 4);
++        ggml_backend_tensor_set_async(im.be, im.i_mslot, im.h_mslot, 0, (size_t) k * 4);
++        if (draft) {
++            const int p = pos[k - 1];
++            for (int64_t t = 0; t < im.BS; ++t) {
++                const int id = t == 0 ? bonus : im.cfg.noise_id;
++                strata::v41::ds41_embd_row(im.embd, im.embd_type, im.D, id, im.h_emb + (size_t) (t * im.D));
++                im.h_bpos[t] = p + 1 + (int) t;
++                float * m = im.h_mask + (size_t) (t * MP);
++                std::fill(m, m + MP, NEG_INF);
++                for (int64_t s = 0; s < WIN; ++s) {
++                    const int q = im.filled[(size_t) s];
++                    if (q >= 0 && q <= p && q > p - WIN) m[s] = 0.0f;
++                }
++                for (int64_t j = 0; j < im.BS; ++j) m[WIN + j] = 0.0f;
++            }
++            *im.h_bonus = bonus;
++            ggml_backend_tensor_set_async(im.be, im.i_emb, im.h_emb, 0, (size_t) (im.D * im.BS) * 4);
++            ggml_backend_tensor_set_async(im.be, im.i_bpos, im.h_bpos, 0, (size_t) im.BS * 4);
++            ggml_backend_tensor_set_async(im.be, im.i_mask, im.h_mask, 0, (size_t) (MP * im.BS) * 4);
++            ggml_backend_tensor_set_async(im.be, im.i_bonus, im.h_bonus, 0, 4);
++            if (im.samp_t > 0.0f) {
++                const size_t n = (size_t) (im.V * im.BS);
++                const size_t off = std::uniform_int_distribution<size_t>(0, im.gpool.size() - n)(im.srng);
++                std::memcpy(im.h_gum, im.gpool.data() + off, n * 4);
++                *im.h_invt = 1.0f / im.samp_t;
++                ggml_backend_tensor_set_async(im.be, im.i_gum, im.h_gum, 0, n * 4);
++                ggml_backend_tensor_set_async(im.be, im.i_invt, im.h_invt, 0, 4);
++            }
++        }
++        if (!gr.allocated) {
++            if (!gr.ga) gr.ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.be));
++            if (!ggml_gallocr_alloc_graph(gr.ga, gr.gf)) { im.err = "DSpark graph allocation failed"; return false; }
++            gr.gf->uid = ggml_graph_next_uid();
++            gr.allocated = true;
++        }
++        if (ggml_backend_graph_compute_async(im.be, gr.gf) != GGML_STATUS_SUCCESS) {
++            im.err = "DSpark graph compute failed";
++            return false;
++        }
++        if (draft) {
++            for (size_t i = 0; i < gr.ids.size(); ++i) {
++                ggml_backend_tensor_get_async(im.be, gr.ids[i], &im.h_ids[i], 0, 4);
++                ggml_backend_tensor_get_async(im.be, gr.conf[i], &im.h_conf[i], 0, 4);
++            }
++            if (mode == 2 && !gr.q.empty()) {
++                ggml_backend_tensor_get_async(im.be, gr.q[0], im.h_q, 0, (size_t) im.V * 4);
++                im.q_ready_mask = 1u;
++            }
++        }
++        ggml_backend_synchronize(im.be);
++        if (draft) {
++            for (size_t i = 0; i < gr.ids.size(); ++i) {
++                ids[i] = im.h_ids[i];
++                conf[i] = im.h_conf[i];
++            }
++        }
++        im.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        return true;
++    }
++
+     std::vector<int32_t> mp(pos, pos + k), ms((size_t) k);
+     for (int i = 0; i < k; ++i) { ms[(size_t) i] = pos[i] % (int) WIN; im.filled[(size_t) ms[(size_t) i]] = pos[i]; }
+     ggml_backend_tensor_set(im.i_main, mh, 0, (size_t) k * (size_t) (3 * im.D) * 4);
+     ggml_backend_tensor_set(im.i_mpos, mp.data(), 0, (size_t) k * 4);
+     ggml_backend_tensor_set(im.i_mslot, ms.data(), 0, (size_t) k * 4);
+-    const bool draft = bonus >= 0;
+     if (draft) {
+         const int p = pos[k - 1];
+         // embeddings of [bonus, noise x4] (trunk token_embd rows, ds41_embd_row: F16 or a quant type)
+@@ -621,9 +764,6 @@ bool Ds41DSpark::step(const float * mh, const int * pos, int k, int bonus, int *
+             ggml_backend_tensor_set(im.i_invt, &it, 0, 4);
+         }
+     }
+-    const int mode = draft ? (im.samp_t > 0.0f ? 2 : 1) : 0;
+-    Impl::G & gr = im.graph(k, mode);
+-    im.last_draft = mode == 2 ? &gr : nullptr;
+     // ONE gallocr serves every cached graph, and ggml_gallocr only places tensors whose data is NULL: a cached graph
+     // kept the addresses of its FIRST allocation, which a later, bigger graph's reserve frees (the buffer is
+     // reallocated) - --serve crashed (CUDA invalid argument in a cpy) when a 16-row seeding graph ran again after the
+diff --git a/tools/v41/engine/ds41_dspark.hpp b/tools/v41/engine/ds41_dspark.hpp
+index 8914cfc6..e9bc003c 100644
+--- a/tools/v41/engine/ds41_dspark.hpp
++++ b/tools/v41/engine/ds41_dspark.hpp
+@@ -33,6 +33,8 @@ struct Ds41DSparkConfig {
+     /// The trunk's output.weight already on `backend` (Ds41Dense::weight): shared instead of a second copy (-0.7 GB).
+     /// Any type (a requantized dense head only moves acceptance - drafts are verified).  nullptr = load from main_gguf.
+     ggml_tensor * shared_head = nullptr;
++    /// Optional already-pinned token_embd bytes from Ds41Dense (STRATA_EMBD_RAM), avoiding mmap page faults.
++    const uint8_t * shared_embd = nullptr;
+     int cuda_device = -1;   ///< CUDA ordinal for cudaSetDevice around graph compute (layer-split head GPU)
+     bool restore_device = false;   ///< put the caller's current device back after a step (the drafter on its own card)
+ };
+diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
+index 33dae039..1c58e7b2 100644
+--- a/tools/v41/engine/ds41_generate.cpp
++++ b/tools/v41/engine/ds41_generate.cpp
+@@ -1376,6 +1376,7 @@ int main(int argc, char ** argv) {
+         constexpr int kD3PfRows = 8;
+         static_assert(kD3PfRows <= Ds41MoeTier::kMaxMulti, "the prefetch is consumed by ONE tier call per layer");
+         bool pv_pred_ready = false;
++        bool pv_taps_async = false;
+         auto pv_layer = [&](int l) -> bool {
+             Ds41Dense & d = ds41_dense_for(pipe, l);
+             Ds41MoeTier & tr = ds41_tier_for(pipe, l);
+@@ -1620,6 +1621,10 @@ int main(int argc, char ** argv) {
+             static const bool dfly_on = !a.serve && std::getenv("STRATA_DFLY2") && *std::getenv("STRATA_DFLY2");
+             for (int j = 0; j < 3 && !dfly_on; ++j) {
+                 if (l != dm_layers[j]) continue;
++                if (!dprof && !pipe.enabled() && d.queue_tap_read(j)) {
++                    pv_taps_async = true;
++                    continue;
++                }
+                 if (!d.read_state(vx, vpre)) { ferr = d.last_error(); return false; }
+                 const size_t HC = vx.size() / ((size_t) m * n_embd);
+                 for (int t = 0; t < m; ++t)
+@@ -1649,6 +1654,10 @@ int main(int argc, char ** argv) {
+         vlog.resize((size_t) m * nv);
+         if (!head_logits(0, m, vlog.data())) return false;
+         lap(3);
++        if (pv_taps_async) {
++            pipe.dense(0).finish_taps(vh.data(), m);
++            lap(2);
++        }
+         if (dprof && pv_n % 16 == 0)
+             std::fprintf(stderr, "verify pass ms/token: dense %.2f tier %.2f taps %.2f logits %.2f (%ld passes, %ld tokens)\n",
+                          pv_ms[0] / pv_tok, pv_ms[1] / pv_tok, pv_ms[2] / pv_tok, pv_ms[3] / pv_tok, pv_n, pv_tok);
+@@ -1759,6 +1768,7 @@ int main(int argc, char ** argv) {
+             sc.main_gguf = a.model;
+             sc.max_append = 16;
+             if (!std::getenv("STRATA_DSPARK_OWN_HEAD")) sc.shared_head = dense.weight("output.weight");   // -0.7 GB
++            sc.shared_embd = dense.embd_data();
+ #ifdef STRATA_ENABLE_CUDA
+             if (pipe.head_offload()) cudaSetDevice(pipe.head->cuda_device);
+             else if (pipe.enabled()) cudaSetDevice(pipe.stages[(size_t) (pipe.n_stages() - 1)].cuda_device);
+@@ -4557,11 +4567,15 @@ int main(int argc, char ** argv) {
+                     const char* v = std::getenv("STRATA_DSPARK_COST");
+                     return v != nullptr && v[0] != '0';
+                 }();
+-                static strata::spec::DraftPolicy cost_pol(strata::spec::DraftPolicy::kMaxT);
++                static std::array<strata::spec::DraftPolicy, 3> cost_pols = {
++                    strata::spec::DraftPolicy(strata::spec::DraftPolicy::kMaxT),
++                    strata::spec::DraftPolicy(strata::spec::DraftPolicy::kMaxT),
++                    strata::spec::DraftPolicy(strata::spec::DraftPolicy::kMaxT),
++                };
+                 static const bool cost_pol_ready = [] {
+-                    cost_pol.set_robust(true);
++                    for (auto & cp : cost_pols) cp.set_robust(true);
+                     if (const char* tab = std::getenv("STRATA_DSPARK_COST_TABLE"); tab != nullptr && tab[0] != '\0') {
+-                        // "T1,T2,..;T1,T2,..;T1,..": row costs of the 3 context bands (< 6K, < 24K, longer); one list seeds the first
++                        // "T1,T2,..;T1,T2,..;T1,..": row costs of the 3 context bands (< 6K, < 24K, longer) for default regime
+                         double ms[strata::spec::DraftPolicy::kMaxT] = {};
+                         int n = 0, bucket = 0;
+                         for (const char* q = tab; *q != '\0' && bucket < strata::spec::DraftPolicy::kCtxBuckets;) {
+@@ -4569,11 +4583,14 @@ int main(int argc, char ** argv) {
+                             while (*q != '\0' && *q != ',' && *q != ';') ++q;
+                             const bool end_list = *q == ';' || *q == '\0';
+                             if (*q != '\0') ++q;
+-                            if (end_list) { cost_pol.seed_costs(ms, n, 6.0, bucket++); n = 0; }
++                            if (end_list) { cost_pols[0].seed_costs(ms, n, 6.0, bucket++); n = 0; }
+                         }
+                     }
+                     return true;
+                 }();
++                (void) cost_pol_ready;
++                const int pol_idx = (a.route_bias <= 0.05f && a.route_bias_file <= 0.05f) ? 2 : (a.route_bias < 0.75f ? 1 : 0);
++                strata::spec::DraftPolicy & cost_pol = cost_pols[(size_t) pol_idx];
+                 static const int lk_max = std::getenv("STRATA_SERVE_LOOKUP") ? std::max(0, std::min(kVerify - 2, std::atoi(std::getenv("STRATA_SERVE_LOOKUP")))) : 0;
+                 static const int lk_g = std::getenv("STRATA_LOOKUP_NGRAM") ? std::max(1, std::atoi(std::getenv("STRATA_LOOKUP_NGRAM"))) : 3;
+                 static const bool lk_agree = !(std::getenv("STRATA_LOOKUP_AGREE") && std::getenv("STRATA_LOOKUP_AGREE")[0] == '0');
+@@ -4643,6 +4660,7 @@ int main(int argc, char ** argv) {
+                     }
+                     float round_p[kVerify] = {};   // this round's draft confidences as probabilities (STRATA_DSPARK_COST)
+                     if (cost_window_on) {
++                        cost_pol.set_context(P + 1);
+                         // DSpark's own width first (its drafts' confidences through the learned acceptance curve), then
+                         // the copy against it: both are capped by the cuts above - the policy only narrows them.
+                         strata::spec::DraftPolicy::ChainState st;
+-- 
+2.53.0
+

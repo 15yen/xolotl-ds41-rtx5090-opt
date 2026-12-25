@@ -1,0 +1,85 @@
+{
+  "corpus": "local/benchmarks/ppl_corpus/eval_mixed.txt",
+  "ids_file": "local/benchmarks/ppl_corpus/eval_mixed.i32",
+  "routing": "exact (--route-bias 0 --route-bias-file 0 --no-enc-skip --kv-fp4 --o-fp8)",
+  "ppl": {
+    "atomicchat": {
+      "ppl": 2.6435,
+      "mean_nll": 0.9721,
+      "n_tokens": 3475,
+      "top1": 0.754
+    },
+    "ista_pure": {
+      "ppl": 2.6021,
+      "mean_nll": 0.9563,
+      "n_tokens": 3475,
+      "top1": 0.759
+    },
+    "ista_lora_1.0": {
+      "ppl": 2.6125,
+      "mean_nll": 0.9603,
+      "n_tokens": 3475,
+      "top1": 0.756
+    }
+  },
+  "comparisons": {
+    "ista_pure_ref__vs__ista_lora_1.0": {
+      "ref_file": "/tmp/logits_ista_pure.bin",
+      "cand_file": "/tmp/logits_ista_lora10.bin",
+      "rows_compared": 3476,
+      "vocab": 129280,
+      "kl_mean": 0.006402493700678988,
+      "kl_median": 0.00025782582628011805,
+      "kl_p95": 0.02918827938856859,
+      "kl_p99": 0.05777304789797351,
+      "kl_max": 0.4832112607636443,
+      "kl_rev_mean": 0.006408339845267754,
+      "top1_agreement": 0.974108170310702,
+      "ppl_ref": 2.6020680418219504,
+      "ppl_cand": 2.61250729119853,
+      "mean_nll_ref": 0.9563065295646892,
+      "mean_nll_cand": 0.9603104081764243,
+      "ppl_tokens": 3475
+    },
+    "ista_pure_ref__vs__atomicchat": {
+      "ref_file": "/tmp/logits_ista_pure.bin",
+      "cand_file": "/tmp/logits_atomicchat.bin",
+      "rows_compared": 3476,
+      "vocab": 129280,
+      "kl_mean": 0.12806442119534586,
+      "kl_median": 0.008330352126333335,
+      "kl_p95": 0.5789452527584387,
+      "kl_p99": 1.0800287484079234,
+      "kl_max": 2.073171886376284,
+      "kl_rev_mean": 0.13556675416170036,
+      "top1_agreement": 0.8800345224395857,
+      "ppl_ref": 2.6020680418219504,
+      "ppl_cand": 2.643496721125466,
+      "mean_nll_ref": 0.9563065295646892,
+      "mean_nll_cand": 0.972102556339077,
+      "ppl_tokens": 3475
+    },
+    "ista_lora_1.0_ref__vs__atomicchat": {
+      "ref_file": "/tmp/logits_ista_lora10.bin",
+      "cand_file": "/tmp/logits_atomicchat.bin",
+      "rows_compared": 3476,
+      "vocab": 129280,
+      "kl_mean": 0.12594771415013595,
+      "kl_median": 0.007960174937797593,
+      "kl_p95": 0.5507017669459635,
+      "kl_p99": 1.025080422941456,
+      "kl_max": 2.0305150552028324,
+      "kl_rev_mean": 0.1325338051017844,
+      "top1_agreement": 0.880897583429229,
+      "ppl_ref": 2.61250729119853,
+      "ppl_cand": 2.643496721125466,
+      "mean_nll_ref": 0.9603104081764243,
+      "mean_nll_cand": 0.972102556339077,
+      "ppl_tokens": 3475
+    }
+  },
+  "lora_load_log": [
+    "ds41_dense: --lora <MODEL_DIR>/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf: scale 1.000, alpha 1.0, 82 projections (40 tensors on unsupported weights skipped: routed experts / attn_output_a / MTP)",
+    "ds41_dense: --lora: 82 adapter products on 82 projections, 3.4 MiB on the card"
+  ]
+}

@@ -1,0 +1,75 @@
+From 04ecffa45c015c10fc795c7d723a1c37a6f8b2c0 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Sat, 19 Dec 2026 19:56:52 +0900
+Subject: [PATCH 2/7] opt(engram): Zen 5 AVX-512 IQ4_NL dequantization and
+ STRATA_ENGRAM_THREADS
+
+- Bit-exact AVX-512 + F16C (_cvtsh_ss + _mm512_permutexvar_ps) IQ4_NL row dequantization
+- Add STRATA_ENGRAM_THREADS override for parallel RAM/NVMe Engram worker pool
+---
+ tools/v41/engine/ds41_engram.cpp | 28 +++++++++++++++++++++++++++-
+ 1 file changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/tools/v41/engine/ds41_engram.cpp b/tools/v41/engine/ds41_engram.cpp
+index d1fdf1f9..f4e62c86 100644
+--- a/tools/v41/engine/ds41_engram.cpp
++++ b/tools/v41/engine/ds41_engram.cpp
+@@ -18,6 +18,9 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <sstream>
++#if defined(__AVX512F__) && defined(__F16C__)
++#include <immintrin.h>
++#endif
+ 
+ namespace strata::v41 {
+ 
+@@ -351,6 +354,26 @@ void Ds41Engram::deq_row(const uint8_t * w, const uint8_t * s, float * o) const
+     if (qtype_ == kQ2k) { q2k_dequant(w, o, dim_); return; }
+     if (qtype_ == kMxfp8) { mxfp8_dequant(w, o, dim_); return; }
+     if (qtype_ == kIq4nl) {
++#if defined(__AVX512F__) && defined(__F16C__)
++        const __m512 lut = _mm512_setr_ps(
++            -127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
++               1.f,   13.f,  25.f,  38.f,  53.f,  69.f,  89.f, 113.f);
++        const __m512i mask4 = _mm512_set1_epi32(0xf);
++        for (int64_t b = 0; b < dim_ / 32; ++b) {
++            const uint8_t * blk = w + b * kIq4nlBlock;
++            uint16_t dh;
++            std::memcpy(&dh, blk, 2);
++            const float d = _cvtsh_ss(dh);
++            const __m512 vd = _mm512_set1_ps(d);
++            const __m128i raw = _mm_loadu_si128((const __m128i *) (blk + 2));
++            const __m512i idx = _mm512_cvtepu8_epi32(raw);
++            const __m512i lo = _mm512_and_si512(idx, mask4);
++            const __m512i hi = _mm512_srli_epi32(idx, 4);
++            _mm512_storeu_ps(o + b * 32,      _mm512_mul_ps(vd, _mm512_permutexvar_ps(lo, lut)));
++            _mm512_storeu_ps(o + b * 32 + 16, _mm512_mul_ps(vd, _mm512_permutexvar_ps(hi, lut)));
++        }
++        return;
++#else
+         for (int64_t b = 0; b < dim_ / 32; ++b) {
+             const uint8_t * blk = w + b * kIq4nlBlock;
+             uint16_t dh;
+@@ -363,6 +386,7 @@ void Ds41Engram::deq_row(const uint8_t * w, const uint8_t * s, float * o) const
+             }
+         }
+         return;
++#endif
+     }
+     for (int64_t q = 0; q < dim_ / 32; ++q) {
+         const float sc = std::ldexp(1.0f, (int) s[q] - 127);
+@@ -669,7 +693,9 @@ bool Ds41Engram::open(const Ds41Geometry & g, const std::vector<std::string> & d
+         }
+         tables_.push_back(t);
+     }
+-    for (int i = 0; i < std::max(1, threads); ++i)       // the pool is the disk's queue depth
++    const int env_th = std::getenv("STRATA_ENGRAM_THREADS") ? std::atoi(std::getenv("STRATA_ENGRAM_THREADS")) : 0;
++    const int pool_th = env_th > 0 ? std::min(64, env_th) : std::max(1, threads);
++    for (int i = 0; i < pool_th; ++i)                    // the pool is the disk's queue depth
+         workers_.emplace_back([this] { pump(); });
+     nthreads_ = (int64_t) workers_.size();
+     if (engram_nocache()) std::fprintf(stderr, "engram: STRATA_ENGRAM_NOCACHE=1: table reads bypass the OS file cache (a test switch)\n");
+-- 
+2.53.0
+
