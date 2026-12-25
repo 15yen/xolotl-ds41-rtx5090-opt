@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Example launcher for RTX 5090 (32 GB) + 96 GB DDR5 + Dual NVMe 3-tier MoE setup.
 # Copy to "${XOLOTL_DIR}/local/engine.sh" and set MODEL_DIR / XOLOTL_DIR for your host.
+# Prepare blobs & copy bundled artifacts first via ./configs/prepare-artifacts-and-blobs.sh.
 
 XOLOTL_DIR="${XOLOTL_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 MODEL_DIR="${MODEL_DIR:-/path/to/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF}"
@@ -23,9 +24,9 @@ export STRATA_EMBD_RAM="${STRATA_EMBD_RAM:-1}"
 export STRATA_ARENA_ALIGN="${STRATA_ARENA_ALIGN:-1}"
 export STRATA_ARENA_DEDUP="${STRATA_ARENA_DEDUP:-1}"
 export STRATA_ARENA_REBAL="${STRATA_ARENA_REBAL:-0}"
-# Skip the top 1,650 never-evicted VRAM experts (~13.2 GiB) from the 72.5-73.5 GiB RAM arena so keep-cache's
-# evictable VRAM tail (~900 slots) stays backed by pinned RAM (protected in arena_victim) while promoting ~810 more
-# hot NVMe experts into RAM for exact routing.
+# Skip the top 1,650 never-evicted VRAM experts (~13.2 GiB) from the 72.5 GiB (Vision) / 73.5 GiB (Text)
+# pinned RAM arena (cgroup MemoryMax=89G, MemorySwapMax=0) so keep-cache's evictable VRAM tail (~900 slots)
+# stays backed by pinned RAM (protected in arena_victim) while promoting ~810 more hot NVMe experts into RAM.
 export STRATA_ARENA_SKIP_HEAD="${STRATA_ARENA_SKIP_HEAD:-1650}"
 export DS41_PASS_GRAPH_MIB="${DS41_PASS_GRAPH_MIB:-768}"
 export STRATA_BLOB_PRIMARY="${STRATA_BLOB_PRIMARY-$MODEL_DIR/xolotl-opt-ista-1214.experts.primary}"
@@ -66,7 +67,13 @@ export STRATA_SERVE_PREFIX_SAVE="${STRATA_SERVE_PREFIX_SAVE:-1}"
 
 # ---- Lossless Sampled DSpark + Per-Regime Cost Window + Fast Async Drafter (Opt v3) ----
 export STRATA_SERVE_DSPARK="${STRATA_SERVE_DSPARK-$MODEL_DIR/DeepSeek-V4.1-Flash-1214-DSpark-xolotl.gguf}"
-export STRATA_DSPARK_KEEP="${STRATA_DSPARK_KEEP:-$XOLOTL_DIR/local/dspark-1214-opt-counts.txt:80,56,44}"
+# Copied from artifacts/dspark-1214-opt-counts.txt by configs/prepare-artifacts-and-blobs.sh
+# (or set OPT_REPO_DIR to point directly at this companion repo's artifacts/ directory).
+DEFAULT_DSPARK_COUNTS="$XOLOTL_DIR/local/dspark-1214-opt-counts.txt"
+if [[ -n "${OPT_REPO_DIR:-}" && -f "$OPT_REPO_DIR/artifacts/dspark-1214-opt-counts.txt" ]]; then
+  DEFAULT_DSPARK_COUNTS="$OPT_REPO_DIR/artifacts/dspark-1214-opt-counts.txt"
+fi
+export STRATA_DSPARK_KEEP="${STRATA_DSPARK_KEEP:-${DEFAULT_DSPARK_COUNTS}:80,56,44}"
 export STRATA_DSPARK_EXP_TYPE="${STRATA_DSPARK_EXP_TYPE:-q2_K}"
 export STRATA_DSPARK_FAST="${STRATA_DSPARK_FAST:-1}"
 export STRATA_DSPARK_SAMPLE="${STRATA_DSPARK_SAMPLE:-1}"

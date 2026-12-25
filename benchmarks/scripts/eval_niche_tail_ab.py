@@ -39,13 +39,20 @@ import json
 import re
 import statistics
 import struct
-import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sandbox_exec import (  # noqa: E402
+    DEFAULT_DOCKER_IMAGE,
+    VALID_SANDBOX_MODES,
+    resolve_sandbox_backend,
+    run_python_sandboxed,
+)
 
 ROUTING_CONFIG: dict[str, tuple[str, dict[str, float]]] = {
     "exact": ("-exact", {"route_bias": 0.0, "route_bias_file": 0.0}),
@@ -458,14 +465,23 @@ def check_forbidden_punycode_usage(code: str, forbid_modules: list[str]) -> str 
     return None
 
 
-def score_code_task(task: dict, content: str, per_test_timeout: float = 5.0) -> dict:
+def score_code_task(
+    task: dict,
+    content: str,
+    per_test_timeout: float = 5.0,
+    *,
+    sandbox: str = "auto",
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
+) -> dict:
     code = extract_python_code(content)
+    backend = resolve_sandbox_backend(sandbox, docker_image=docker_image)
     if not code:
         return {
             "passed": False,
             "tests_passed": 0,
             "tests_total": len(task["tests"]),
             "error": "No Python code extracted",
+            "sandbox_backend": backend,
             "test_details": [],
         }
     forbid_err = check_forbidden_punycode_usage(code, task.get("forbid_modules") or [])
@@ -475,6 +491,7 @@ def score_code_task(task: dict, content: str, per_test_timeout: float = 5.0) -> 
             "tests_passed": 0,
             "tests_total": len(task["tests"]),
             "error": forbid_err,
+            "sandbox_backend": backend,
             "test_details": [],
         }
 
@@ -482,39 +499,25 @@ def score_code_task(task: dict, content: str, per_test_timeout: float = 5.0) -> 
     tests_passed = 0
     details = []
     first_err = None
-    with tempfile.TemporaryDirectory(prefix="eval_niche_") as td:
-        sol_path = Path(td) / "solution.py"
-        sol_path.write_text(code, encoding="utf-8")
-        for tname, tcode in task["tests"]:
-            harness = (
-                "import sys\n"
-                f"sys.path.insert(0, {td!r})\n"
-                "from solution import *\n"
-                + tcode.strip()
-                + "\n"
-            )
-            tfile = Path(td) / f"test_{tname}.py"
-            tfile.write_text(harness, encoding="utf-8")
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "-I", str(tfile)],
-                    capture_output=True,
-                    text=True,
-                    timeout=per_test_timeout,
-                )
-                if proc.returncode == 0:
-                    tests_passed += 1
-                    details.append({"name": tname, "ok": True})
-                else:
-                    msg = (proc.stderr or proc.stdout).strip().splitlines()
-                    err = msg[-1] if msg else f"exit {proc.returncode}"
-                    details.append({"name": tname, "ok": False, "error": err[:220]})
-                    if first_err is None:
-                        first_err = f"{tname}: {err[:220]}"
-            except subprocess.TimeoutExpired:
-                details.append({"name": tname, "ok": False, "error": f"timeout ({per_test_timeout:.0f}s)"})
-                if first_err is None:
-                    first_err = f"{tname}: timeout ({per_test_timeout:.0f}s)"
+    max_nproc = int(task.get("max_nproc", 0))
+
+    for tname, tcode in task["tests"]:
+        res = run_python_sandboxed(
+            code,
+            tcode.strip(),
+            timeout_s=per_test_timeout,
+            sandbox=sandbox,
+            docker_image=docker_image,
+            max_nproc=max_nproc,
+        )
+        if res.ok:
+            tests_passed += 1
+            details.append({"name": tname, "ok": True})
+        else:
+            err = res.error or f"exit {res.returncode}"
+            details.append({"name": tname, "ok": False, "error": err[:220]})
+            if first_err is None:
+                first_err = f"{tname}: {err[:220]}"
 
     return {
         "passed": tests_passed == tests_total,
@@ -522,14 +525,22 @@ def score_code_task(task: dict, content: str, per_test_timeout: float = 5.0) -> 
         "tests_total": tests_total,
         "error": first_err,
         "code_extracted_len": len(code),
+        "sandbox_backend": backend,
         "test_details": details,
     }
 
 
-def score_task(task: dict, content: str, reasoning: str) -> dict:
+def score_task(
+    task: dict,
+    content: str,
+    reasoning: str,
+    *,
+    sandbox: str = "auto",
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
+) -> dict:
     kind = task["kind"]
     if kind == "code":
-        sc = score_code_task(task, content)
+        sc = score_code_task(task, content, sandbox=sandbox, docker_image=docker_image)
         sc["correct"] = sc["passed"]
         return sc
 
@@ -849,7 +860,8 @@ def punycode_decode(encoded: str) -> str:
 '''
 
 
-def self_test() -> None:
+def self_test(sandbox: str = "auto", docker_image: str = DEFAULT_DOCKER_IMAGE) -> None:
+    backend = resolve_sandbox_backend(sandbox, docker_image=docker_image)
     assert len(NICHE_TASKS) == 10
 
     # Independently verify ground truths for N01, N03, N05, N06, N07, N08, N09
@@ -869,14 +881,22 @@ def self_test() -> None:
     # Score positive & negative cases for every task
     for task in NICHE_TASKS:
         if task["kind"] == "code":
-            sc_ok = score_task(task, f"```python\n{_REF_PUNYCODE}\n```", "")
-            assert sc_ok["passed"] is True, sc_ok
-            sc_forbid = score_task(task, "```python\nimport codecs\ndef punycode_encode(s): return s\n```", "")
+            sc_ok = score_task(task, f"```python\n{_REF_PUNYCODE}\n```", "", sandbox=sandbox, docker_image=docker_image)
+            assert sc_ok["passed"] is True and sc_ok["sandbox_backend"] == backend, sc_ok
+            sc_forbid = score_task(
+                task,
+                "```python\nimport codecs\ndef punycode_encode(s): return s\n```",
+                "",
+                sandbox=sandbox,
+                docker_image=docker_image,
+            )
             assert sc_forbid["passed"] is False and "Forbidden" in (sc_forbid.get("error") or ""), sc_forbid
             sc_builtin = score_task(
                 task,
                 "```python\ndef punycode_encode(s): return s.encode('punycode').decode('ascii')\n```",
                 "",
+                sandbox=sandbox,
+                docker_image=docker_image,
             )
             assert sc_builtin["passed"] is False and "Forbidden" in (sc_builtin.get("error") or ""), sc_builtin
         else:
@@ -931,7 +951,7 @@ def self_test() -> None:
         md = compare_reports(paths)
         assert "N01_ieee754_subnormal_hex" in md and "N10_rfc3492_punycode_impl" in md
 
-    print("eval_niche_tail_ab.py self-test OK (10/10 tasks & reference oracles verified)")
+    print(f"eval_niche_tail_ab.py self-test OK (10/10 tasks & reference oracles verified, sandbox_backend={backend})")
 
 
 # ---------------------------------------------------------------------------
@@ -946,17 +966,21 @@ def main() -> None:
     ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--only", default="", help="Comma-separated task ids or domains")
+    ap.add_argument("--sandbox", choices=list(VALID_SANDBOX_MODES), default="auto", help="OS sandbox backend for generated code")
+    ap.add_argument("--docker-image", default=DEFAULT_DOCKER_IMAGE, help="Docker image when --sandbox docker")
     ap.add_argument("--compare", nargs="+", help="Compare 2+ saved JSON result files and print Markdown table")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
     if args.self_test:
-        self_test()
+        self_test(sandbox=args.sandbox, docker_image=args.docker_image)
         return
 
     if args.compare:
         print(compare_reports(args.compare))
         return
+
+    sandbox_backend = resolve_sandbox_backend(args.sandbox, docker_image=args.docker_image)
 
     label = args.label or args.routing
     with urllib.request.urlopen(args.url.rstrip("/") + "/health", timeout=15) as r:
@@ -1024,7 +1048,7 @@ def main() -> None:
 
         content = resp["content"]
         reasoning = resp["reasoning"]
-        score = score_task(task, content, reasoning)
+        score = score_task(task, content, reasoning, sandbox=args.sandbox, docker_image=args.docker_image)
 
         if task["kind"] == "code":
             tag = f"{'PASS' if score['passed'] else 'FAIL'} ({score['tests_passed']}/{score['tests_total']})"
@@ -1066,6 +1090,7 @@ def main() -> None:
     report = {
         "label": label,
         "routing": args.routing,
+        "sandbox_backend": sandbox_backend,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "url": args.url,
         "base_model": base_model,
@@ -1078,6 +1103,8 @@ def main() -> None:
             "max_tokens": args.max_tokens,
             "routing": args.routing,
             "strata_tune": strata_tune,
+            "sandbox": args.sandbox,
+            "sandbox_backend": sandbox_backend,
         },
         "health": health,
         "summary": summary,

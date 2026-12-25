@@ -30,14 +30,20 @@ import ast
 import json
 import re
 import statistics
-import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
 from collections import Counter
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sandbox_exec import (  # noqa: E402
+    DEFAULT_DOCKER_IMAGE,
+    VALID_SANDBOX_MODES,
+    resolve_sandbox_backend,
+    run_python_sandboxed,
+)
 
 # ---------------------------------------------------------------------------
 # Frontier Math (FM1..FM3) — all independently verified by DP / brute-force /
@@ -916,8 +922,16 @@ def analyze_repetition(reasoning: str, content: str, finish_reason: str | None) 
     }
 
 
-def score_coding(item: dict, content: str, per_test_timeout: float = 5.0) -> dict:
+def score_coding(
+    item: dict,
+    content: str,
+    per_test_timeout: float = 5.0,
+    *,
+    sandbox: str = "auto",
+    docker_image: str = DEFAULT_DOCKER_IMAGE,
+) -> dict:
     code = extract_python_code(content)
+    backend = resolve_sandbox_backend(sandbox, docker_image=docker_image)
     if not code:
         return {
             "passed": False,
@@ -925,6 +939,7 @@ def score_coding(item: dict, content: str, per_test_timeout: float = 5.0) -> dic
             "tests_total": len(item["tests"]),
             "error": "No Python code extracted",
             "code_extracted_len": 0,
+            "sandbox_backend": backend,
             "test_details": [],
         }
     forbid_err = check_forbidden_imports(code, item.get("forbid_modules") or [])
@@ -935,6 +950,7 @@ def score_coding(item: dict, content: str, per_test_timeout: float = 5.0) -> dic
             "tests_total": len(item["tests"]),
             "error": forbid_err,
             "code_extracted_len": len(code),
+            "sandbox_backend": backend,
             "test_details": [],
         }
 
@@ -942,41 +958,25 @@ def score_coding(item: dict, content: str, per_test_timeout: float = 5.0) -> dic
     tests_passed = 0
     details = []
     first_err = None
+    max_nproc = int(item.get("max_nproc", 0))
 
-    with tempfile.TemporaryDirectory(prefix="eval_fc_") as td:
-        sol_path = Path(td) / "solution.py"
-        sol_path.write_text(code, encoding="utf-8")
-
-        for tname, tcode in item["tests"]:
-            harness = (
-                "import sys\n"
-                f"sys.path.insert(0, {td!r})\n"
-                "from solution import *\n"
-                + tcode.strip()
-                + "\n"
-            )
-            tfile = Path(td) / f"test_{tname}.py"
-            tfile.write_text(harness, encoding="utf-8")
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "-I", str(tfile)],
-                    capture_output=True,
-                    text=True,
-                    timeout=per_test_timeout,
-                )
-                if proc.returncode == 0:
-                    tests_passed += 1
-                    details.append({"name": tname, "ok": True})
-                else:
-                    msg = (proc.stderr or proc.stdout).strip().splitlines()
-                    err = msg[-1] if msg else f"exit {proc.returncode}"
-                    details.append({"name": tname, "ok": False, "error": err[:220]})
-                    if first_err is None:
-                        first_err = f"{tname}: {err[:220]}"
-            except subprocess.TimeoutExpired:
-                details.append({"name": tname, "ok": False, "error": f"timeout ({per_test_timeout:.0f}s)"})
-                if first_err is None:
-                    first_err = f"{tname}: timeout ({per_test_timeout:.0f}s)"
+    for tname, tcode in item["tests"]:
+        res = run_python_sandboxed(
+            code,
+            tcode.strip(),
+            timeout_s=per_test_timeout,
+            sandbox=sandbox,
+            docker_image=docker_image,
+            max_nproc=max_nproc,
+        )
+        if res.ok:
+            tests_passed += 1
+            details.append({"name": tname, "ok": True})
+        else:
+            err = res.error or f"exit {res.returncode}"
+            details.append({"name": tname, "ok": False, "error": err[:220]})
+            if first_err is None:
+                first_err = f"{tname}: {err[:220]}"
 
     return {
         "passed": tests_passed == tests_total,
@@ -984,6 +984,7 @@ def score_coding(item: dict, content: str, per_test_timeout: float = 5.0) -> dic
         "tests_total": tests_total,
         "error": first_err,
         "code_extracted_len": len(code),
+        "sandbox_backend": backend,
         "test_details": details,
     }
 
@@ -1247,7 +1248,8 @@ def compare_reports(paths: list[str]) -> str:
     return "\n".join(lines)
 
 
-def self_test() -> None:
+def self_test(sandbox: str = "auto", docker_image: str = DEFAULT_DOCKER_IMAGE) -> None:
+    backend = resolve_sandbox_backend(sandbox, docker_image=docker_image)
     assert extract_final_int("Step by step...\nFINAL_ANSWER: 7,627,554") == 7627554
     assert extract_final_int("Result is \\boxed{18432}.") == 18432
     ok_rep = analyze_repetition(
@@ -1263,7 +1265,18 @@ def self_test() -> None:
     assert resolve_routing("ds41", "exact") == ("ds41-exact", {"route_bias": 0.0, "route_bias_file": 0.0})
     assert resolve_routing("ds41", "fast") == ("ds41-fast", {"route_bias": 0.5, "route_bias_file": 0.3})
     assert resolve_routing("ds41", "default") == ("ds41", {"route_bias": 1.0, "route_bias_file": 0.6})
-    print("eval_frontier_ab.py self-test OK")
+
+    # Verify sandboxed coding evaluation (pass + failure)
+    mock_task = {
+        "id": "FC_sandbox_smoke",
+        "forbid_modules": [],
+        "tests": [("add", "assert add2(2, 3) == 5")],
+    }
+    sc_ok = score_coding(mock_task, "```python\ndef add2(a, b):\n    return a + b\n```", sandbox=sandbox, docker_image=docker_image)
+    assert sc_ok["passed"] is True and sc_ok["sandbox_backend"] == backend, sc_ok
+    sc_bad = score_coding(mock_task, "```python\ndef add2(a, b):\n    return a - b\n```", sandbox=sandbox, docker_image=docker_image)
+    assert sc_bad["passed"] is False and sc_bad["sandbox_backend"] == backend, sc_bad
+    print(f"eval_frontier_ab.py self-test OK (sandbox_backend={backend})")
 
 
 def main():
@@ -1275,17 +1288,21 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--only", default="", help="Comma-separated category (FM,FC) or task id filter")
+    ap.add_argument("--sandbox", choices=list(VALID_SANDBOX_MODES), default="auto", help="OS sandbox backend for generated code")
+    ap.add_argument("--docker-image", default=DEFAULT_DOCKER_IMAGE, help="Docker image when --sandbox docker")
     ap.add_argument("--compare", nargs="+", help="Compare 2+ saved JSON result files and print Markdown table")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
     if args.self_test:
-        self_test()
+        self_test(sandbox=args.sandbox, docker_image=args.docker_image)
         return
 
     if args.compare:
         print(compare_reports(args.compare))
         return
+
+    sandbox_backend = resolve_sandbox_backend(args.sandbox, docker_image=args.docker_image)
 
     with urllib.request.urlopen(args.url.rstrip("/") + "/health", timeout=15) as r:
         health = json.load(r)
@@ -1379,7 +1396,7 @@ def main():
             }
             tag = f"{'PASS' if score['correct'] else 'FAIL'} ({extracted} vs {task['expected']})"
         else:
-            score = score_coding(task, content)
+            score = score_coding(task, content, sandbox=args.sandbox, docker_image=args.docker_image)
             tag = f"{'PASS' if score['passed'] else 'FAIL'} ({score['tests_passed']}/{score['tests_total']})"
             if not score["passed"] and score.get("error"):
                 tag += f" [{score['error'][:60]}]"
@@ -1419,6 +1436,7 @@ def main():
     report = {
         "label": args.label,
         "routing": args.routing,
+        "sandbox_backend": sandbox_backend,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "url": args.url,
         "base_model": base_model,
@@ -1431,6 +1449,8 @@ def main():
             "max_tokens": args.max_tokens,
             "routing": args.routing,
             "strata_tune": strata_tune,
+            "sandbox": args.sandbox,
+            "sandbox_backend": sandbox_backend,
         },
         "health": health,
         "summary": summary,

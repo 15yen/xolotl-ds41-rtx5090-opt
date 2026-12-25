@@ -1,54 +1,73 @@
 # xolotl-ds41-rtx5090-opt
 
-RTX 5090 single-GPU optimization patch series, reproducible 3-tier memory configs, and empirical routing-bias / quality benchmark suite for running **`DeepSeek-V4.1-Flash-1214` (763B MoE)** on **`Indras-Mirror/Xolotl`**.
+RTX 5090 single-GPU optimization patch series, reproducible 3-tier memory configs, bundled routing artifacts, and empirical routing-bias / quality benchmark suite for running **`DeepSeek-V4.1-Flash-1214` (763B MoE)** on **`Indras-Mirror/Xolotl`**.
 
 > 日本語版ドキュメント: [docs/README.ja.md](docs/README.ja.md)
 
 This repository is a lightweight companion to upstream [`Indras-Mirror/Xolotl`](https://github.com/Indras-Mirror/Xolotl) (pinned base commit `cdb98208d750c1b6edbf99dad71f3ddaad018186`). It contains **no model weights or raw logs**—only:
-- **`patches/`**: 7 clean, topic-scoped `git am` patches + vendored `llama.cpp` patch (`6050b467c07a95c7b87debd4ddac2f8ba8d9b807`) + `apply-patches.sh`
-- **`configs/`**: Generalized Blackwell `sm_120a` build script, launcher (`engine.sh.example`), and Vision / Vision+LoRA JSON profiles
-- **`benchmarks/`**: Reproducible benchmark & evaluation scripts, mixed PPL corpus (`eval_mixed.txt`), raw summary JSONs, and a lightweight quantitative extraction of all **36 tasks × 3 routing modes (108 evaluations)**
+- **`patches/`**: 7 clean, topic-scoped `git am` patches + vendored `llama.cpp` patch (`6050b467c07a95c7b87debd4ddac2f8ba8d9b807`) + hardened `apply-patches.sh` (SHA-256 verification, strict base-commit checks, worktree dry-run, automatic rollback)
+- **`artifacts/`**: Small non-weight routing/calibration artifacts (`rank-ista-1214-opt.bin`, `dspark-1214-opt-counts.txt`) + [artifacts/README.md](artifacts/README.md) with formats, SHA-256 checksums, and from-scratch regeneration instructions
+- **`configs/`**: Generalized Blackwell `sm_120a` build script, dual-NVMe blob/artifact prep script (`prepare-artifacts-and-blobs.sh`), launcher (`engine.sh.example`), and Vision / Vision+LoRA JSON profiles
+- **`benchmarks/`**: Reproducible benchmark & evaluation scripts (with fail-closed OS sandboxing via `sandbox_exec.py` and full-vocab logit verifier `verify_logits_bit_exact.py`), mixed PPL corpus (`eval_mixed.txt` + verified `eval_mixed.i32` + `tokenize_ppl_corpus.py`), raw summary JSONs, and quantitative extraction of all **36 tasks × 3 routing modes (108 evaluations)**
 
 ---
 
 ## 1. Headline Results
 
-Hardware: **1× NVIDIA RTX 5090 (32 GB GDDR7)** · **AMD Ryzen 7 9700X (8C/16T Zen 5 AVX-512)** · **96 GB DDR5** · **Dual NVMe (Gen4 primary + Gen3 mirror)**  
+Hardware: **1× NVIDIA RTX 5090 (32 GB GDDR7)** · **AMD Ryzen 7 9700X (8C/16T Zen 5 AVX-512)** · **96 GB DDR5 physical (93.1 GiB Linux MemTotal; systemd cgroup hard limit `MemoryMax=89G` [89 GiB] with `MemorySwapMax=0`; 72.5 GiB Vision / 73.5 GiB Text pinned MoE Arena)** · **Dual NVMe (Gen4 primary + Gen3 mirror)**  
 Model: **`ISTA-DASLab` `DeepSeek-V4.1-Flash-1214` GSQ-RCO `IQ2_XXS` (2.00 bpw)** + standalone **`IQ4_NL` Engram** + **`q2_K` DSpark (`80,56,44`)** + **Standby `BF16` Vision** (0 MiB idle VRAM) + optional **82-projection FP32 `--lora` (`scale=1.0`, +3.4 MiB VRAM)**
 
-| Metric | Baseline / Stock | Optimized (`Opt v4`) | Speedup / Change |
+| Metric | Baseline / Reference | Optimized (`Opt v4`) | Speedup / Change |
 | --- | ---: | ---: | ---: |
 | **96K Fresh Prefill** (`cache_n=0`) | 73.636 s (1,305.0 tok/s) | **30.378 s (3,163.3 tok/s)** | **2.42× (+142.4%)** |
 | **34.5K Fresh Prefill** (`cache_n=0`) | 29.195 s (1,183.2 tok/s) | **16.434 s (2,102.0 tok/s)** | **1.78× (+77.7%)** |
 | **32K→33K KV-Reuse Multi-Turn Decode** (`default`) | 92.13 tok/s (96K ref) | **120.20 tok/s** (33K) / **101.77 tok/s** (96K) | **2.31× vs `-exact`** |
 | **Zero-File `regrow_cache` per Turn** | ~1,030 ms | **~100–159 ms** | **~8–10× faster** |
 | **Bit-Exact `-exact` (`0.0/0.0`) Short Greedy Decode** | 25.93 tok/s avg | **45.25–47.52 tok/s avg** (up to **52.6 tok/s**) | **+74.5% to +83.3%** |
-| **Sampled `<think>` Decode** (`-fast` / `default`) | 71.51 / 78.96 tok/s | **93.44 / 103.82 tok/s** (avg) | **2.02× / 2.24× vs `-exact`** |
-| **2,557-tok `-exact` Determinism SHA-256** | `f3707f1749642bd0` | **`f3707f1749642bd0`** | **100% Bit-Exact** |
+| **Short Greedy Decode** (`T=0`, `-fast` / `default`) | Stock: 71.51 / 78.96 tok/s | **91.42 / 95.35 tok/s**¹ | **+27.8% / +20.8%** |
+| **Sampled `<think>` Decode** (`T=1.0`, `-fast` / `default`) | Pre-sampled-DSpark (`Opt v2`): 83.10 / 87.65 tok/s (`-exact` `Opt v4`: 46.32 tok/s) | **93.44 / 103.82 tok/s** | **2.02× / 2.24× vs `-exact`** |
+| **2,557-tok `-exact` Determinism SHA-256** | `f3707f1749642bd0` | **`f3707f1749642bd0`** | **Bit-exact under fixed state**² |
 | **Non-Duplicated Memory-Resident Experts** | ~8,798 unique | **10,739 unique** (2,558 VRAM + 9,089 RAM, `skip_head=1650`) | **>92% unbiased mass** |
+
+¹ *Short Greedy (`T=0`) `Opt v4` figures (`91.42 / 95.35 tok/s`) are from the identical-condition 3-mode run (`perf_3modes_identical.json`, 6 trials × 256 tok); the separate Stock→`Opt v4` A/B run in Section 6 measured `88.51 / 99.29 tok/s` mean.*  
+² *See Section 3 ("Numerical Semantics & Verification Scope") for exact definitions of bitwise-identical paths, distributional lossless speculative verification, and active quantization flags.*
 
 ---
 
 ## 2. 3-Tier Memory Architecture
 
-To fit a 763B MoE model efficiently on a single 32 GB GPU + 96 GB DDR5 host without swapping:
+To fit a 763B MoE model efficiently on a single 32 GB GPU + **96 GB DDR5 physical (93.1 GiB Linux MemTotal; systemd cgroup hard limit `MemoryMax=89G` [89 GiB] with `MemorySwapMax=0`)** host without swapping:
 
 1. **Tier 1 — GPU VRAM (RTX 5090, 32 GB GDDR7)**:
    - Vision encoder runs in standby CPU RAM (`per_image: true, standby: true, lend_mib: 3200`) → **0 MiB idle VRAM** during text inference.
-   - Asymmetric DSpark drafter keep set **`80,56,44`** (180 experts vs uniform 192), measured from layer routing counts for **98.2% / 99.7% / 100.0%** MTP layer coverage.
+   - Asymmetric DSpark drafter keep set **`80,56,44`** (180 experts vs uniform 192), measured from bundled `artifacts/dspark-1214-opt-counts.txt` (`1,521` routed picks per MTP layer) for **98.22% / 99.34% / 100.00%** layer coverage.
    - Holds **~2,558–2,567** hottest experts (depending on Vision / LoRA profile) plus dense weights, KV cache (`--kv-fp4`), and CUDA Pass Graphs (`DS41_PASS_GRAPH_MIB=768`).
 2. **Tier 2 — Non-Duplicated Pinned DDR5 Arena (72.5 GiB Vision / 73.5 GiB Text)**:
    - `--arena-skip-resident` + `STRATA_ARENA_DEDUP=1` + **`STRATA_ARENA_SKIP_HEAD=1650`** excludes only the top 1,650 never-evicted VRAM experts (~13.2 GiB) from the pinned RAM arena.
    - The evictable VRAM tail (~900 slots) remains backed by pinned RAM and is protected in `arena_victim()`, allowing **zero-NVMe `regrow_cache` (~100 ms)** while promoting **~810 additional hot NVMe experts** into RAM.
 3. **Tier 3 — Dual-NVMe 4 KiB-Aligned Zero-Copy `O_DIRECT` Striping**:
-   - Primary Gen4 NVMe blob (`STRATA_BLOB_PRIMARY`) + Mirror Gen3 NVMe blob (`STRATA_BLOB_MIRROR`).
+   - Primary Gen4 NVMe blob (`STRATA_BLOB_PRIMARY`, all 15,360 experts) + Mirror Gen3 NVMe blob (`STRATA_BLOB_MIRROR`, coldest 8,046 experts).
    - Tuned for asymmetric bandwidth on Zen 5 8C/16T: `STRATA_D3_READERS=16`, `STRATA_D3_PARTS=32`, `STRATA_DEC_READERS=16`, `STRATA_DEC_PARTS=32`, `STRATA_MIRROR_POLICY=2`, `STRATA_MIRROR_BW=0.33`, `STRATA_BLOB_MIRROR_SHARE=0.28`, `STRATA_D3_SPEC=0`.
 
 ---
 
-## 3. 7-Commit Patch Series (`patches/`)
+## 3. Numerical Semantics & Verification Scope
 
-All changes are cleanly separated onto 7 topic commits based on `Indras-Mirror/Xolotl` `cdb98208d750c1b6edbf99dad71f3ddaad018186` (with vendored `third_party/llama.cpp` pinned at `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`):
+Rather than labeling the entire stack "mathematically lossless", each optimization and runtime flag falls into one of three distinct numerical classes:
+
+| Class | Components / Flags | Guarantee & Verification Method |
+| --- | --- | --- |
+| **(A) Bitwise-identical I/O, caching & SIMD paths** | `read_part_cap` 4 KiB zero-copy `O_DIRECT`, 3-tier `arena_victim()`, `STRATA_TAP_ASYNC`, Zen 5 AVX-512 `IQ4_NL` Engram dequantization | Byte-for-byte identical raw payload transfer or bit-for-bit identical IEEE-754 `float32` computation. Full-vocabulary `float32` logit dump comparison is provided via `benchmarks/scripts/verify_logits_bit_exact.py`. |
+| **(B) Distributionally lossless speculative verification (exact real arithmetic)** | Gumbel-max + `min(1, p/q)` speculative sampling (`spec_accept_q`), `DraftPolicy` window sizing | Preserves the target model's **exact probability distribution in exact real arithmetic** (no approximation bias in the accepted distribution). Under finite-precision IEEE-754 FP32 on GPU, cuBLAS/MMVQ GEMM reductions across verify batch width `m=1` vs `m=2..6` are non-associative (~`1e-6` logit jitter), which can flip greedy `argmax` on near-tied tokens when comparing a **cold** pre-DSpark-open state vs a **warm** post-probe state. Reproducibility checks therefore record separate `cold` and `warm` single 256-bit SHA-256 digests. |
+| **(C) Active quantized / approximate runtime flags in benchmarked profiles** | `--kv-fp4`, `--o-fp8`, `STRATA_DENSE_REQUANT=q6_K` (held constant across all 3 modes), and `route_bias` (`-fast`: `0.5/0.3`, `default`: `1.0/0.6`) | Deliberate speed/memory tradeoffs: KV/attention/dense quantization flags are fixed identically across `exact`/`fast`/`default` so comparisons isolate routing bias; `route_bias > 0` intentionally biases MoE routing toward resident tiers (measured in Section 4.1 via float64 KL / PPL / Top-1 agreement). |
+
+> **Code-Evaluation OS Sandbox**: All code-generation evaluation scripts (`eval_quality_ab.py`, `eval_frontier_ab.py`, `eval_niche_tail_ab.py`) execute model-generated code through `sandbox_exec.py`, enforcing **fail-closed** isolation via `bubblewrap` (full namespace isolation) or `docker --network=none --read-only`, combined with `PR_SET_NO_NEW_PRIVS` and POSIX `RLIMIT` caps.
+
+---
+
+## 4. 7-Commit Patch Series (`patches/`)
+
+All changes are cleanly separated into 7 topic commits based on `Indras-Mirror/Xolotl` `cdb98208d750c1b6edbf99dad71f3ddaad018186` (with vendored `third_party/llama.cpp` pinned at `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`):
 
 | Patch | Area | Key Changes |
 | --- | --- | --- |
@@ -56,11 +75,11 @@ All changes are cleanly separated onto 7 topic commits based on `Indras-Mirror/X
 | `0002-opt-engram-*.patch` | Engram CPU | Zen 5 AVX-512 + F16C (`_cvtsh_ss` + `_mm512_permutexvar_ps`) bit-exact `IQ4_NL` Engram dequantization + `STRATA_ENGRAM_THREADS`. |
 | `0003-opt-moe-*.patch` | MoE Arena | Partial VRAM-resident skip (`STRATA_ARENA_SKIP_HEAD`) and evictable-tail protection in the pinned RAM arena. |
 | `0004-opt-prefill-*.patch` | Prefill (`Opt v2`) | `STRATA_ASYNC_SPANS=1`, multi-span `upload_span` memoization, true pinned readback, `STRATA_FINISH_CHUNK=4096`, Vision-safe `STRATA_DS41_ENGRAM_AHEAD=1`. |
-| `0005-opt-decode-*.patch` | Decode (`Opt v3`) | Fast async `DSpark` (`STRATA_DSPARK_FAST=1`, lossless Gumbel-max `STRATA_DSPARK_SAMPLE=1`, `STRATA_DSPARK_SAMPLE_T=0.65`), per-regime `DraftPolicy` isolation, zero-sync `pass_v` taps (`STRATA_TAP_ASYNC=1`), `STRATA_PASSV_FPRED=1`, cached `logits` (`STRATA_HEAD_CACHE=1`), batched `STRATA_INPUT_PACK=1`. |
+| `0005-opt-decode-*.patch` | Decode (`Opt v3`) | Fast async `DSpark` (`STRATA_DSPARK_FAST=1`, Gumbel-max `STRATA_DSPARK_SAMPLE=1`, `STRATA_DSPARK_SAMPLE_T=0.65`), per-regime `DraftPolicy` isolation, zero-sync `pass_v` taps (`STRATA_TAP_ASYNC=1`), `STRATA_PASSV_FPRED=1`, cached `logits` (`STRATA_HEAD_CACHE=1`), batched `STRATA_INPUT_PACK=1`. |
 | `0006-opt-exact-*.patch` | Exact (`Opt v4`) | True zero-copy 4 KiB-aligned `O_DIRECT` via `read_part_cap` in `gpu_run_n_ex`/`gpu_run`, device-direct `pass_v` `o_fn` (`STRATA_X_DEV=1`, eliminating 80 round-trip PCIe transfers/pass), 3-tier `arena_victim()` tail + `im.pf_e` protection (removing `s_pf` sync stalls), subadditive `DraftPolicy` guard + `stale()` re-probe, `d3_bank` slot expansion (`STRATA_D3_STAGE_SLOTS=32`). |
 | `0007-opt-lora-*.patch` | LoRA / Engram | Full 82-projection FP32 `--lora` (including `engram_kv`), preserving `STRATA_SHEXP_GLU=1` fusion (+3.4 MiB VRAM), plus 5-shard standalone `--engram` GGUF loading. |
 
-Apply and verify:
+Apply and verify (hardened `apply-patches.sh` checks exact patch count = 7, SHA-256 digests, clean working trees, strict pinned base commits by default, worktree/submodule support, atomic pre-flight dry-run in a detached worktree, and automatic rollback on failure; pass `--allow-base-mismatch` only if intentionally testing another base commit):
 
 ```bash
 ./patches/apply-patches.sh /path/to/Xolotl --check --with-llama-cpp
@@ -70,7 +89,7 @@ Apply and verify:
 
 ---
 
-## 4. Empirical Study 1: Routing-Bias Quality vs. Speed Tradeoff
+## 5. Empirical Study 1: Routing-Bias Quality vs. Speed Tradeoff
 
 All measurements below were run on **`deepseek-v4.1-flash-1214-ISTA-Uncensored-LoRA-IQ2_XXS`** (`lora_scale=1.0`, `Opt v4`).
 
@@ -78,11 +97,11 @@ All measurements below were run on **`deepseek-v4.1-flash-1214-ISTA-Uncensored-L
 | --- | :---: | --- |
 | **`default`** (no suffix) | `1.0 / 0.6` | Fastest raw decode; strongest VRAM bias. Higher risk of `<think>` bloat & truncation. |
 | **`-fast`** | `0.5 / 0.3` | Upstream-recommended balance. Halves KL distortion vs `default` while keeping ~2× decode speed. |
-| **`-exact`** | `0.0 / 0.0` | Unbiased, bit-exact reference routing. Best for niche specs & deterministic verification. |
+| **`-exact`** | `0.0 / 0.0` | Unbiased reference routing (with fixed `--kv-fp4`/`--o-fp8`/`q6_K` dense flags). Best for niche specs & deterministic verification. |
 
-### 4.1 Decode-Tier PPL, KL Divergence & Routing Shift (`routing_modes_ppl_kl.json`)
+### 5.1 Decode-Tier PPL, KL Divergence & Routing Shift (`routing_modes_ppl_kl.json`)
 
-Evaluated with `--bias-prompt 2567 --no-enc-skip --ctx 8192 --ppl --dump-logits` over **3,475 tokens** (`eval_mixed.txt`, DSpark disabled, float64 KL), plus `STRATA_ROUTE_METER=1` (mean over 4 prompts, `max_new=192`).
+Evaluated with `--bias-prompt 2567 --no-enc-skip --ctx 8192 --ppl --dump-logits` over **3,475 scored tokens** (`eval_mixed.i32`, 3,476 tokens including `BOS=0`, DSpark disabled, float64 KL), plus `STRATA_ROUTE_METER=1` (mean over 4 prompts, `max_new=192`).
 
 | Mode | PPL | mean NLL | mean KL vs `exact` | p99 KL vs `exact` | Top-1 Agree (All / EN / JA / Code) | Expert Swap % | Router Weight Kept % | Tier Split (VRAM / RAM / PCIe / NVMe) |
 | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |
@@ -94,7 +113,7 @@ Per-language Top-1 agreement vs `exact`:
 - **`fast`**: Rust `98.18%` · Python `98.22%` · C++ `96.96%` · Japanese `92.11%` · English `86.78%`
 - **`default`**: Rust `97.82%` · Python `97.24%` · C++ `95.95%` · Japanese `87.61%` · English `82.24%`
 
-### 4.2 Strictly Identical-Condition Speed & TTFT (`perf_3modes_identical.json`)
+### 5.2 Strictly Identical-Condition Speed & TTFT (`perf_3modes_identical.json`)
 
 Verified with `strata_tokenizer-deepseek3` (**0-token BPE diff**, `cache_n=0` across all 42 fresh requests, Run ID `427d50df4d`).
 
@@ -123,7 +142,7 @@ Verified with `strata_tokenizer-deepseek3` (**0-token BPE diff**, `cache_n=0` ac
 | **Short Greedy (1,536 tok)** | 92.35 / **95.35 tok/s** (2.01×) / 1,219.5 ms | 87.35 / **91.42 tok/s** (1.92×) / 1,221.0 ms | 48.45 / **47.52 tok/s** (1.00×) / 1,269.8 ms |
 | **Sampled `<think>` (1,536 tok)** | 99.50 / **103.82 tok/s** (2.24×) / 1,663.3 ms | 90.10 / **93.44 tok/s** (2.02×) / 1,502.0 ms | 46.50 / **46.32 tok/s** (1.00×) / 1,836.4 ms |
 
-### 4.3 36-Task × 3-Mode Quality Evaluation (`task_evaluations_108_summary.json`)
+### 5.3 36-Task × 3-Mode Quality Evaluation (`task_evaluations_108_summary.json`)
 
 | Suite | Metric | **`exact`** (`0.0/0.0`) | **`fast`** (`0.5/0.3`) | **`default`** (`1.0/0.6`) |
 | --- | --- | ---: | ---: | ---: |
@@ -132,27 +151,32 @@ Verified with `strata_tokenizer-deepseek3` (**0-token BPE diff**, `cache_n=0` ac
 | **Standard (20)** | C1 Non-Refusal / C2 Max 8-gram Rep | 5/5 / **0.0111** | 5/5 / 0.0196 | 5/5 / 0.0325 |
 | **Standard (20)** | Truncated / Output tok / Wall Time | 3/20 / 69,132 / 1,321.9 s | 5/20 / 69,463 / **815.5 s** | 7/20 / 78,747 / 841.8 s |
 | **Frontier (6)** | Total (FM / FC / Unit Tests) | 2/6 (1/3 / 1/3 / 9/28) | **3/6** (2/3 / 1/3 / 9/28) | **3/6** (2/3 / 1/3 / 9/28) |
-| **Frontier (6)** | `<think>` Rep Loops / Truncated / Wall | 1/6 / 2/6 / 813.3 s | **0/6** / 2/6 / 470.4 s | 1/6 / 3/6 / 438.1 s |
+| **Frontier (6)** | Heuristic `content_8gram_rep > 0.25`¹ / Truncated / Wall | 1/6 / 2/6 / 813.3 s | **0/6** / 2/6 / 470.4 s | 1/6 / 3/6 / 438.1 s |
+| **All 36 Tasks** | `<think>` degenerate phrase loop (same 8-gram ≥ 8×)² | **0/36** | 3/36 (max 328×) | 2/36 (max 469×) |
 | **All 36 Tasks** | Objective Pass / Unit Tests / Truncated | **22/28** / **48/67** / **6/36** | **22/28** / **48/67** / 9/36 | 21/28 / 41/67 / 11/36 |
+| **All 36 Tasks** | **Total Wall Time (all 3 suites)** | 2,636.8 s | 1,561.8 s | **1,513.8 s** (−48.0 s / −3.1% vs `fast`) |
+
+¹ *`content_8gram_rep > 0.25` is the Frontier script's built-in heuristic: in `FC2`, overall 8-gram overlap across parser/AST boilerplate code scored `0.2988` (`exact`) / `0.2254` (`fast`) / `0.2951` (`default`), straddling the `0.25` threshold even though the maximum repeat count of any single 8-gram was only **3×**.*  
+² *`<think>` degenerate phrase loop counts tasks where the exact same 8-gram repeats **≥ 8 times** inside `<think>` reasoning traces (`exact: 0/36`, `fast: 3/36` max 328×, `default: 2/36` max 469×).*
 
 Key empirical findings:
-- **Wall-Clock Inversion (Standard 20)**: Although `default` decodes faster per token (`113.48` vs `102.84 tok/s`), excess VRAM bias inflated `<think>` output by **+9,284 tokens (+13.4%)** and pushed `B5_thompson_nfa_regex` into a `6,144`-token repetition loop (scoring `0/7` tests at a misleading `209.3 tok/s`). As a result, **`-fast` finished faster end-to-end (`815.5 s` < `841.8 s`, −26.3 s) with 39/39 unit tests**.
+- **Standard-20 Inversion vs. All-36 Total Wall Time**: On the Standard 20 suite (`max_tokens=6144`), although `default` decodes faster per token (`113.48` vs `102.84 tok/s`), excess VRAM bias inflated `<think>` output by **+9,284 tokens (+13.4%)** and pushed `B5_thompson_nfa_regex` into a `6,144`-token repetition loop (scoring `0/7` tests at a misleading `209.3 tok/s`), so **`-fast` finished faster end-to-end (`815.5 s` < `841.8 s`, −26.3 s) with 39/39 unit tests**. Across **all 36 tasks combined**, however, `default` finished in **`1,513.8 s`** vs `fast` **`1,561.8 s`** (and `exact` `2,636.8 s`)—meaning `default` was **`48.0 s` (`3.1%`) faster overall**, at the cost of unit tests dropping **`48/67 → 41/67`** and truncations rising **`9/36 → 11/36`**.
 - **Cold-Tier Specialist Degradation**: Under biased routing, rare protocol/spec facts requiring non-VRAM experts degraded first—`N04_sysv_x86_64_abi_layout` passed only on `exact` (failed on both `fast` and `default`), `N03_utf8_maximal_subpart` passed on `exact`/`fast` (failed on `default`), and `N06_aes_sbox_gf256` passed on `exact`/`default` (truncated at 4,096 tok on `fast`).
 
-### 4.4 Practical Routing Mode Selection Guide
+### 5.4 Practical Routing Mode Selection Guide
 
-- **Recommended daily default — `-fast` (`0.5 / 0.3`)**: Only `+0.0197` PPL above `exact` (`97.83%` code Top-1 agreement), `39/39` standard unit tests, zero Frontier repetition loops, and faster real-world completion time than `default`.
-- **Highest accuracy & spec fidelity — `-exact` (`0.0 / 0.0`)**: Best for ABI/encoding/crypto specs (`8/10` niche), cold-tier specialist knowledge, and deterministic bit-exact verification (~46–52 tok/s decode).
-- **Speed-first short turns — `default` (`1.0 / 0.6`)**: Fastest raw decode (up to `120.2 tok/s` at 33K reuse) for short or non-`<think>` chat, with higher truncation risk on complex multi-step code reasoning.
+- **Recommended daily default — `-fast` (`0.5 / 0.3`)**: Only `+0.0197` PPL above `exact` (`97.83%` code Top-1 agreement), `39/39` standard unit tests, zero Frontier `content_8gram_rep > 0.25` flags, and `26.3 s` faster than `default` on Standard 20 (`+48.0 s` / `+3.1%` slower across all 36 tasks).
+- **Highest accuracy & spec fidelity — `-exact` (`0.0 / 0.0`)**: Best for ABI/encoding/crypto specs (`8/10` niche), `0/36` `<think>` degenerate loops, cold-tier specialist knowledge, and deterministic verification (~46–52 tok/s decode).
+- **Speed-first short turns — `default` (`1.0 / 0.6`)**: Fastest raw decode (up to `120.2 tok/s` at 33K reuse) for short or non-`<think>` chat, with higher truncation (`11/36`) and code-regression risk (`41/67` unit tests) on complex multi-step reasoning.
 
 ---
 
-## 5. Empirical Study 2: Official `ISTA-DASLab` Full GSQ-RCO + FP32 `--lora` vs `imatrix` Adaptation
+## 6. Empirical Study 2: Official `ISTA-DASLab` Full GSQ-RCO + FP32 `--lora` vs `imatrix` Adaptation
 
 Moving from an `imatrix` conversion (`AtomicChat`) to the official `ISTA-DASLab` full GSQ-RCO `IQ2_XXS` base + runtime 82-projection FP32 `--lora` (`scale=1.0`, `ppl_kl_3way.json`):
 
 | Configuration | PPL | mean NLL | mean KL vs Pure | Top-1 Agree | Standard A / B / C1 | C2 Max 8-gram Rep | Frontier (6) |
-| --- | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
 | `AtomicChat` (`imatrix`) | 2.6435 | 0.9721 | 0.12806 | 88.00% | 6/6 · 6/6 (39/39) · 5/5 | 0.7649 (loop collapse) | 1/6 (0/3 FM, 1/3 FC) |
 | `ISTA-DASLab` Pure | **2.6021** | **0.9563** | — (ref) | — (ref) | 6/6 · 6/6 (39/39) · 5/5 | 0.0310 | **2/6** (1/3 FM, 1/3 FC) |
 | **`ISTA + FP32 --lora (1.0)`** | **2.6125** | **0.9603** | **0.00640** | **97.41%** | **6/6 · 6/6 (39/39) · 5/5** | **0.0111** | **2/6** (1/3 FM, 1/3 FC) |
@@ -161,7 +185,7 @@ On the dedicated 6-prompt refusal suite, both `ISTA Pure` and `ISTA + FP32 --lor
 
 ---
 
-## 6. Optimization Progression (Stock vs Opt v1–v4)
+## 7. Optimization Progression (Stock vs Opt v1–v4)
 
 ### Prefill Progression (`cache_n=0`)
 
@@ -193,23 +217,42 @@ On the dedicated 6-prompt refusal suite, both `ISTA Pure` and `ISTA + FP32 --lor
 
 ---
 
-## 7. Quickstart & Reproducing Summaries
+## 8. Quickstart & Full Reproduction
 
 ```bash
 # 1. Inspect saved benchmark summaries (no live server required)
 python3 benchmarks/scripts/bench_3modes_perf.py --summary benchmarks/results/perf_3modes_identical.json
 
-# 2. Apply patches & build on a clean Indras-Mirror/Xolotl checkout (cdb98208)
+# 2. Verify patch integrity & apply onto a clean Indras-Mirror/Xolotl checkout (cdb98208)
+./patches/apply-patches.sh /path/to/Xolotl --check --with-llama-cpp
 ./patches/apply-patches.sh /path/to/Xolotl --with-llama-cpp
 ./configs/build-rtx5090.sh /path/to/Xolotl
 
-# 3. Copy configs/engine.sh.example & configs/config-ista-1214-vision-lora.example.json
-#    to /path/to/Xolotl/local/ and replace <MODEL_DIR> / <XOLOTL_DIR> with your paths.
+# 3. Verify bundled PPL/KL corpus tokenization (DeepSeek-V3 BPE + BOS=0)
+python3 benchmarks/scripts/tokenize_ppl_corpus.py \
+  --tokenizer-dir /path/to/Xolotl/local/tokenizer --verify
+
+# 4. Copy bundled rank/dspark artifacts, build Primary (135 GiB, 15,360 experts) &
+#    Mirror (65 GiB, coldest 8,046 experts) blobs, and verify byte-for-byte with --check-mirror
+#    (Add --regenerate-rank to rebuild rank.bin from scratch via STRATA_ROUTE_LOG + v41_rank_route_log.py)
+./configs/prepare-artifacts-and-blobs.sh \
+  --xolotl-dir /path/to/Xolotl \
+  --model /path/to/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf \
+  --primary-out /primary/nvme/xolotl-opt-ista-1214.experts.primary \
+  --mirror-out /mirror/nvme/xolotl-opt-ista-1214.experts.mirror
+
+# 5. Copy configs/engine.sh.example & configs/config-ista-1214-vision-lora.example.json
+#    to /path/to/Xolotl/local/ and replace <MODEL_DIR>, <XOLOTL_DIR>, and <OPT_REPO_DIR>.
+
+# 6. Print PPL/KL evaluation commands for the strict decode-tier protocol
+python3 benchmarks/scripts/run_ppl_kl.py cmd
 ```
+
+See [artifacts/README.md](artifacts/README.md) for artifact formats, SHA-256 checksums, and manual regeneration steps for `rank.bin`, `dspark-counts.txt`, and `eval_mixed.i32`.
 
 ---
 
-## 8. License & Credits
+## 9. License & Credits
 
 Released under the [MIT License](LICENSE).  
 Built on top of upstream [`Indras-Mirror/Xolotl`](https://github.com/Indras-Mirror/Xolotl), Strata, `llama.cpp`, and `ISTA-DASLab` `DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`.

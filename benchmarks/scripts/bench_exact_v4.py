@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Phase 4 Exact-Routing Optimization A/B Benchmark & Bit-Exact Determinism Suite.
+"""Phase 4 Exact-Routing Optimization A/B Benchmark & Greedy Determinism Suite.
 Never accesses user conversations or media files.
 Covers:
-  1. Bit-exact greedy output check on `-exact` (temperature=0, seed=42, expected sha256 f3707f1749642bd0 / 0996664c65e574ae).
+  1. Deterministic greedy text SHA-256 check on `-exact` (temperature=0, seed=42), explicitly
+     distinguishing cold pre-DSpark (`f3707f1749642bd0`) vs warm post-DSpark (`0996664c65e574ae`),
+     or enforcing a single 64-char/16-char hash via `--strict-single-hash` / `--expected-sha256`.
+     NOTE: Text SHA-256 matching verifies identical greedy output token sequences on this prompt;
+     for full IEEE-754 float32 logits bit-exact verification, use `verify_logits_bit_exact.py`.
   2. Greedy Short Decode suite (temperature=0, reasoning_effort=none) across exact (0.0/0.0), fast (0.5/0.3), default (1.0/0.6).
   3. Sampled Reasoning (<think>) + Code Generation Decode suite on `-exact` (and optional default/fast)
      at temperature=1.0, top_p=0.95, reasoning_effort=high.
@@ -18,8 +22,26 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bench_decode_v3 import EXPECTED_EXACT_SHA256S, REASONING_DECODE_PROMPTS  # noqa: E402
+from bench_decode_v3 import (  # noqa: E402
+    EXPECTED_COLD_PRE_DSPARK_SHA256,
+    EXPECTED_WARM_POST_DSPARK_SHA256,
+    REASONING_DECODE_PROMPTS,
+    evaluate_greedy_hash,
+)
 from bench_suite import DECODE_PROMPTS, make_synthetic_context, post_chat  # noqa: E402
+
+
+def self_test() -> None:
+    """Offline verification of state-separated and strict single-hash greedy determinism logic."""
+    cold_full = EXPECTED_COLD_PRE_DSPARK_SHA256 + ("0" * 48)
+    warm_full = EXPECTED_WARM_POST_DSPARK_SHA256 + ("b" * 48)
+    r1 = evaluate_greedy_hash(cold_full, server_state="cold")
+    assert r1["greedy_text_match"] is True and r1["matched_state"] == "cold_pre_dspark"
+    r2 = evaluate_greedy_hash(warm_full, server_state="warm")
+    assert r2["greedy_text_match"] is True and r2["matched_state"] == "warm_post_dspark"
+    r3 = evaluate_greedy_hash(warm_full, strict_single_hash=cold_full)
+    assert r3["greedy_text_match"] is False and r3["matched_state"] == "mismatch"
+    print("bench_exact_v4.py self-test OK")
 
 
 def main():
@@ -34,8 +56,29 @@ def main():
     ap.add_argument("--skip-sampled", action="store_true")
     ap.add_argument("--skip-long", action="store_true")
     ap.add_argument("--long-scale", type=int, default=13500)  # ~28K BPE tokens (>24K bucket!)
+    ap.add_argument(
+        "--server-state",
+        choices=["cold", "warm", "either-documented"],
+        default="either-documented",
+        help="Expected server state hash for greedy determinism check (default: either-documented)",
+    )
+    ap.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Optional custom 16-char or 64-char expected SHA-256 hash for a specific model/state",
+    )
+    ap.add_argument(
+        "--strict-single-hash",
+        default=None,
+        help="Strictly require matching a single 64-char or 16-char SHA-256 hash (exit 1 on mismatch)",
+    )
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent.parent / "results" / "opt_v4_exact.json"))
+    ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
+
+    if args.self_test:
+        self_test()
+        return
 
     with urllib.request.urlopen(args.url + "/health", timeout=10) as r:
         health = json.load(r)
@@ -69,6 +112,12 @@ def main():
     }
     det_res, det_wall, _ = post_chat(args.url, det_payload, timeout=600)
     det_tm = det_res["timings"]
+    hash_eval = evaluate_greedy_hash(
+        det_res["sha256_full"],
+        server_state=args.server_state,
+        expected_sha256=args.expected_sha256,
+        strict_single_hash=args.strict_single_hash,
+    )
     det_row = {
         "phase": "exact_determinism_check",
         "prompt_n": det_tm.get("prompt_n"),
@@ -76,13 +125,22 @@ def main():
         "prompt_s": round(det_tm.get("prompt_ms", 0.0) / 1000.0, 3),
         "predicted_n": det_tm.get("predicted_n"),
         "decode_tok_s": round(det_tm.get("predicted_per_second", 0.0), 2),
-        "sha256": det_res["sha256"],
-        "expected_sha256s": sorted(EXPECTED_EXACT_SHA256S),
-        "bit_exact_match": det_res["sha256"] in EXPECTED_EXACT_SHA256S,
+        **hash_eval,
         "wall_s": round(det_wall, 3),
     }
     report["results"].append(det_row)
     print(json.dumps(det_row, ensure_ascii=False), flush=True)
+    if args.strict_single_hash and not hash_eval["greedy_text_match"]:
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"ERROR: --strict-single-hash mismatch: got {hash_eval['sha256_full']} "
+            f"(expected {args.strict_single_hash})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     mode_map = {
         "default": (base_model, {"route_bias": 1.0, "route_bias_file": 0.6}),
@@ -130,6 +188,7 @@ def main():
                     "predicted_ms": round(pred_ms, 1),
                     "decode_tok_s": round(pred_tps, 2),
                     "sha256": res["sha256"],
+                    "sha256_full": res["sha256_full"],
                 }
                 report["results"].append(row)
                 print(json.dumps(row, ensure_ascii=False), flush=True)
@@ -257,6 +316,7 @@ def main():
             "long_exact_decode_tok_s": round(1000.0 * d2_n / d2_ms, 2) if d2_ms else 0.0,
             "wall_s": round(w2, 3),
             "sha256": r2["sha256"],
+            "sha256_full": r2["sha256_full"],
         }
         report["results"].append(row2)
         print(json.dumps(row2, ensure_ascii=False), flush=True)

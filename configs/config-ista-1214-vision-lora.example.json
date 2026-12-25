@@ -37,7 +37,7 @@
     "--vision",
     "--o-fp8",
     "--rank",
-    "<XOLOTL_DIR>/local/rank-ista-1214-opt.bin"
+    "<OPT_REPO_DIR>/artifacts/rank-ista-1214-opt.bin"
   ],
   "cwd": "<XOLOTL_DIR>",
   "tokenizer": "<XOLOTL_DIR>/local/tokenizer",

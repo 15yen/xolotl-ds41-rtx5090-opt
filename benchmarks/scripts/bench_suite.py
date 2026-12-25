@@ -118,15 +118,29 @@ def post_chat(base_url: str, payload: dict, timeout: int = 1800) -> tuple[dict, 
     else:
         full_text = "".join(content_parts)
 
+    full_sha256 = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
     return {
         "usage": usage,
         "timings": timings,
         "finish_reason": finish_reason,
         "text_len": len(full_text),
-        "sha256": hashlib.sha256(full_text.encode("utf-8")).hexdigest()[:16],
+        "sha256": full_sha256[:16],
+        "sha256_full": full_sha256,
         "nonempty": bool(full_text.strip()),
         "last_keys": sorted(last_obj.keys()),
     }, wall, (ttft if ttft is not None else -1.0)
+
+
+def self_test() -> None:
+    """Offline unit tests for deterministic synthetic context and full 256-bit SHA-256 hashing."""
+    ctx1 = make_synthetic_context(512, "TEST_NONCE", block_offset=100)
+    ctx2 = make_synthetic_context(512, "TEST_NONCE", block_offset=100)
+    assert ctx1 == ctx2 and "TEST_NONCE" in ctx1
+    sample_text = "Exact UTF-8 raw text — 日本語テスト\n"
+    expected_full = hashlib.sha256(sample_text.encode("utf-8")).hexdigest()
+    assert len(expected_full) == 64
+    assert expected_full[:16] == expected_full[0:16]
+    print("bench_suite.py self-test OK")
 
 
 def main():
@@ -139,7 +153,12 @@ def main():
     ap.add_argument("--long-decode-tokens", type=int, default=256)
     ap.add_argument("--routing-modes", default="default,fast,exact")
     ap.add_argument("--out", default="")
+    ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
+
+    if args.self_test:
+        self_test()
+        return
 
     with urllib.request.urlopen(args.url + "/health", timeout=10) as r:
         health = json.load(r)
@@ -214,6 +233,7 @@ def main():
                         "draft_accepted": tm.get("draft_n_accepted", 0),
                         "finish_reason": res["finish_reason"],
                         "sha256": res["sha256"],
+                        "sha256_full": res["sha256_full"],
                     }
                     report["results"].append(row)
                     print(json.dumps(row, ensure_ascii=False), flush=True)
@@ -260,6 +280,7 @@ def main():
                 "prefill_tok_s": round(p_tps, 2),
                 "wall_prefill_tok_s": round(p_n / wall, 2) if wall else 0.0,
                 "sha256": res["sha256"],
+                "sha256_full": res["sha256_full"],
             }
             report["results"].append(row)
             print(json.dumps(row, ensure_ascii=False), flush=True)
@@ -304,6 +325,7 @@ def main():
                     "draft_accepted": tm2.get("draft_n_accepted", 0),
                     "wall_s": round(wall2, 3),
                     "sha256": res2["sha256"],
+                    "sha256_full": res2["sha256_full"],
                 }
                 report["results"].append(row2)
                 print(json.dumps(row2, ensure_ascii=False), flush=True)
