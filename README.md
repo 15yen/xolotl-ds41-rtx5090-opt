@@ -1,348 +1,215 @@
-# Xolotl · Opt v5 for RTX 5090
+# Xolotl Opt v5 for RTX 5090
 
-[日本語](docs/README.ja.md) · [Install from main](#8-quickstart-and-reproduction) · [Long conversations](#long-conversations) · [Fixed-input accuracy](#fixed-input-accuracy) · [Routing modes](#5-routing-speed-and-answer-quality-in-opt-v4)
+[日本語](docs/README.ja.md) · [Choose a mode](#2-choosing-between-fast-and-exact) · [Hardware and memory](#3-hardware-and-memory) · [Install from main](#6-quickstart-and-reproduction)
 
-Opt v5 runs **DeepSeek-V4.1-Flash-1214** text inference on one RTX 5090. It overlaps expert transfers with computation, accelerates long-context prefill and multi-token decode, and clears stale prefetch state after Attention or Tier failures.
+Run **DeepSeek-V4.1-Flash-1214** (763B MoE) text inference with [Xolotl](https://github.com/Indras-Mirror/Xolotl) on one 32 GB RTX 5090. The tested system pairs a Ryzen 7 9700X with 96 GB of DDR5 and two NVMe drives.
 
-## 1. Headline results for Opt v5
+## 1. What changes when you move from Opt v4 to Opt v5?
 
-After the initial 96K prompt, three more requests took **19.410 s in fast** and **30.907 s in exact**. Each mode ran one sequence. The lowest observed margin was **824 MiB of free VRAM**. The [paired comparison](#long-conversations) below used an earlier build.
+With a 96K conversation, **the first response started about eight seconds sooner** in both modes. On the long reply after a 1K append, fast gained more decode speed than exact.
 
-- **Hardware** — One RTX 5090 (32 GB GDDR7), Ryzen 7 9700X (8 cores / 16 threads, Zen 5 AVX-512), 96 GB DDR5 (93.1 GiB Linux MemTotal), Gen4 primary and Gen3 mirror NVMe drives.
-- **Software** — Ubuntu 26.04.1, CUDA 13.5, GCC 15.2, CMake Release build for `sm_120a`. The engine had a 72.5 GiB pinned arena, `MemoryMax=89G` and `MemorySwapMax=0`.
-- **Model** — ISTA-DASLab DeepSeek-V4.1-Flash-1214 (763B MoE), GSQ-RCO IQ2_XXS (2.00 bpw), IQ4_NL Engram, FP32 Uncensored LoRA at scale 1.0, q2_K DSpark and BF16 vision on standby. All requests used text.
+| 96K conversation | fast (v4 → v5) | exact (v4 → v5) |
+|---|---:|---:|
+| Initial prefill (tok/s) | 2,904 → 3,791 | 2,901 → 3,764 |
+| Time to first token (TTFT) | 34.01 s → 26.09 s | 34.05 s → 26.27 s |
+| Decode after a 1K append (tok/s) | 132.9 → 162.6 | 59.6 → 64.1 |
+| Total API time for three follow-ups | 23.41 s → 19.66 s (16.02% less time) | 34.42 s → 31.21 s (9.34% less time) |
 
-- **`-fast`** favors resident experts with a VRAM bonus of 0.5 and a file penalty of 0.3. It adapts the draft window to measured costs.
-- **`-exact`** sets both routing biases to zero. Both profiles still use FP4 KV, FP8 attention output and q6_K dense weights.
+On one RTX 5090, we loaded 98,304 tokens, appended 1,024 and then 6,144 tokens, and finished with a 35-token check. Each column shows the mean of two pairs run in opposite version order. **The comparison used Opt v5 just before publication. The published build adds recovery after a failed prefetch.**
 
-### Time to first token and generation speed
+### Reading the timings
 
-On 28 December 2026 each mode started with an empty cache and ran four requests in sequence with DSpark adaptive cost learning, temperature 0, seed 42 and reasoning effort `none`. API time runs through stream completion. TTFT measures time to the first nonempty text, including work beyond prefill. Decode speed divides output tokens after the first by engine generation time.
+- **Prefill** measures how quickly the engine processes new input. **TTFT** starts when the client sends a request and ends when the first nonempty text arrives. It includes work outside prefill.
+- **Decode** is the number of output tokens after the first divided by engine generation time. The 1K append produced 1,024 output tokens, long enough for generation speed to matter.
+- **Total API time** sums the time from each follow-up request to stream completion. It excludes the initial read, server startup and pauses between requests. Output lengths for the initial read, 6K append and short check were 128, 128 and 7 tokens respectively.
 
-| Mode | Request | Reused tokens | New tokens | Output tokens | Finish | API (s) | TTFT (s) | Decode (s) | Decode (tok/s) |
-|---|---|---|---|---|---|---|---|---|---|
-| fast | Initial 96K | 0 | 98304 | 128 | length | 27.842 | 26.051 | 1.790 | 70.95 |
-| fast | Append 1K | 98304 | 1024 | 1024 | length | 9.469 | 3.245 | 6.223 | 164.39 |
-| fast | Append 6K | 99328 | 6144 | 128 | length | 8.611 | 7.144 | 1.466 | 86.64 |
-| fast | Check | 105472 | 35 | 7 | stop | 1.329 | 1.197 | 0.132 | 45.63 |
-| exact | Initial 96K | 0 | 98304 | 128 | length | 30.356 | 26.261 | 4.094 | 31.02 |
-| exact | Append 1K | 98304 | 1024 | 1024 | length | 18.962 | 3.083 | 15.878 | 64.43 |
-| exact | Append 6K | 99328 | 6144 | 128 | length | 10.535 | 6.974 | 3.560 | 35.68 |
-| exact | Check | 105472 | 35 | 7 | stop | 1.410 | 1.062 | 0.347 | 17.27 |
+Both versions used the same input and reuse lengths, adaptive DSpark cost learning, temperature 0 and seed 42. Output token counts matched across versions. Percentages use unrounded means. The direction of the total savings held in both orders, but two pairs cannot establish normal run-to-run variation.
 
-The output limits were 128, 1,024, 128 and 60 tokens. The first three requests hit their limits (`length`). Both checks returned `["Maple",6]` and stopped normally (`stop`). Totals use unrounded times. These single sequences do not estimate run-to-run variation.
+### How context length changes the result
+
+For 32K and 192K, the follow-up was **one** 1,024-token append. Both columns below measure complete requests. The initial and follow-up output lengths were 1 and 512 tokens at 32K, and 128 and 1,024 at 192K. Compare versions within a row because the output budgets vary with the workload.
+
+| History | Mode | Initial API time (v4 → v5) | 1K append (v4 → v5) | Append time saved |
+|---|---|---:|---:|---:|
+| 32K | fast | 16.97 s → 14.22 s | 8.31 s → 7.18 s | 13.59% |
+| 32K | exact | 16.68 s → 14.22 s | 13.43 s → 12.44 s | 7.39% |
+| 192K | fast | 65.91 s → 49.87 s | 12.05 s → 10.25 s | 14.94% |
+| 192K | exact | 68.81 s → 52.07 s | 21.78 s → 19.70 s | 9.51% |
+
+The practical benefit depends on where you spend time. At 96K, fast took 10.768 → 8.756 s for the 6K append, with decode rising from 71.33 to 86.77 tok/s. Exact took 12.321 → 10.626 s, mostly because its first token arrived earlier. Its decode rate changed from 34.60 to 35.73 tok/s. On the final short check, exact TTFT **increased by 19.1 ms** on average. Expect more benefit on long reads than on very short exchanges.
+
+## 2. Choosing between fast and exact
+
+Use the suffix on the model name in your API request. The two aliases share the weights, KV cache format and quantized dense layers. They differ in how strongly the router favors experts already on the GPU.
+
+| API suffix | VRAM bonus / file penalty | When to use it |
+|---|---:|---|
+| `-fast` | 0.5 / 0.3 | Iterating on a large codebase, reading documents or producing long responses where expert transfers add latency. |
+| `-exact` | 0 / 0 | Checking a response without residency bias, especially when a rarely selected expert could matter. |
+
+A positive bias makes transfers less frequent by changing expert selection. Exact removes that bias while retaining FP4 KV, FP8 attention output and q6_K dense weights. It can take longer to answer and can still produce errors.
 
 ### Fixed-input accuracy
 
-One CLI run per mode with [eval_mixed.i32](benchmarks/scripts/ppl_corpus/eval_mixed.i32), context 8192, seed 42, temperature 0, `--bias-prompt 2567 --no-enc-skip --ppl` and DSpark disabled. The reference is a saved Opt v4 dump per mode. All 3,476 × 129,280 FP32 values were finite and matched v4 byte for byte in each mode. Maximum absolute difference was zero. Float64 log-softmax with natural logs scored the 3,475 positions with a next token.
+The **published Opt v5** preserved perplexity on the [mixed public corpus](benchmarks/scripts/ppl_corpus/eval_mixed.i32). Each mode was compared with its own saved Opt v4 reference. All 3,476 full-vocabulary rows of FP32 logits matched byte for byte. The 3,475 positions with a next token give the results below.
 
-| Mode | Identical rows | PPL | Mean NLL | Correct next token | Mean KL(v4 ‖ v5) | Top-1 agreement |
-|---|---|---|---|---|---|---|
-| fast | 3476/3476 | 2.632181205 | 0.967812858 | 2626/3475 | 0 | 3475/3475 |
-| exact | 3476/3476 | 2.612507291 | 0.960310408 | 2627/3475 | 0 | 3475/3475 |
+| Mode | PPL (v4 → v5) | Mean KL(v4 ‖ v5) | Top-1 agreement |
+|---|---:|---:|---:|
+| fast | 2.632181 → 2.632181 | 0 | 100% |
+| exact | 2.612507 → 2.612507 | 0 | 100% |
 
-Top-1 agreement was 100% in both modes. Correctness counts matches to the actual next token. Agreement counts matches to the reference model’s choice. The [reproduction guide](docs/ppl-kl.md#check-the-results--結果の照合) lists the full-vocabulary SHA-256 values.
+Lower PPL means the model assigned more probability to the actual continuation on average. Top-1 agreement here means both versions preferred the same next token. They can agree on an incorrect answer. See the [PPL/KL guide](docs/ppl-kl.md) for the CLI settings, reference digests and scoring range.
 
-### Memory use and startup time
+### What changes with a long conversation?
 
-| Run | Mode | Load or ready (s) | Peak RAM (GiB) | Swap (B) | Min free VRAM (MiB) |
-|---|---|---|---|---|---|
-| CLI | fast | 42.100 | 84.014 | 0 | 1028 |
-| CLI | exact | 33.700 | 84.989 | 0 | 1028 |
-| Server | fast | 58.028 | 86.936 | 0 | 824 |
-| Server | exact | 61.029 | 87.975 | 0 | 824 |
+The long-history comparison used the same pre-publication Opt v5 build as the timing tests. After reusing 112,675 cached tokens, it appended a separate 6,143-token input. The sample covered 64 positions each in English, Japanese, Rust, Python and C++.
 
-The engine alone had a limit of 89 GiB and zero swap. The peak includes all cgroup charges. CLI times measure model loading and server times run to health readiness. Initial VRAM margin was 1.0 GiB and regrowth margin 0.85 GiB. Samples below 1 GiB triggered warnings. The minimum sampled free memory may miss shorter dips. No OOM, CUDA failure or abnormal termination was observed. Leave room for other processes.
-
-Both installation paths tested in December yielded identical sources. The [builder](configs/build-rtx5090.sh) produced one clean build from the patched upstream sources on 28 December. Its `ds41_generate` SHA-256 was `aaffdb664126f6fcf5439617b7453fdf7314e03277aedec4633088fbc50b1754`. Build paths and toolchains can change this digest.
-
-### Long conversations
-
-**Opt v4 versus Opt v5 before the prefetch recovery fix.** The 28 December 2026 comparison used the same RTX 5090, Ryzen 7 9700X, 96 GB DDR5, two NVMe drives, ISTA IQ2_XXS, IQ4_NL Engram and LoRA 1.0. Each mode and length ran twice per version, once with Opt v4 first and once in reverse order. Both used adaptive DSpark costs, temperature 0 and seed 42. Times are means from request to stream completion, excluding startup and pauses between requests. Savings use unrounded means. Two pairs cannot establish typical variance.
-
-| Mode | History | Initial API time (s), v4 → v5 before fix | Follow-up API time (s), v4 → v5 before fix | Follow-up time saved |
+| Mode | PPL (v4 → v5) | Mean KL(v4 ‖ v5) | Top-1 agreement | Correct next tokens (v4 → v5) |
 |---|---:|---:|---:|---:|
-| fast | 32K | 16.97 → 14.22 | 8.31 → 7.18 | 13.6% |
-| fast | 96K | 36.094 → 27.887 | 23.407 → 19.657 | 16.02% |
-| fast | 192K | 65.91 → 49.87 | 12.05 → 10.25 | 14.9% |
-| exact | 32K | 16.68 → 14.22 | 13.43 → 12.44 | 7.4% |
-| exact | 96K | 38.496 → 30.355 | 34.421 → 31.205 | 9.34% |
-| exact | 192K | 68.81 → 52.07 | 21.78 → 19.70 | 9.5% |
+| fast | 4.2474 → 4.2766 (+0.69%) | 0.003861 | 312/320 | 220 → 221 |
+| exact | 4.2346 → 4.2072 (−0.65%) | 0.004005 | 312/320 | 220 → 221 |
 
-At 32K and 192K the follow-up was a single 1,024-token append. Initial / subsequent output counts were 1 / 512 and 128 / 1,024 respectively. At 96K the follow-up column sums **three requests** and fell by **16.02% in fast** and **9.34% in exact**. Output counts matched across versions. After the 98,304-token prompt, the next requests added 1,024, 6,144 and 35 tokens. Their combined API times dropped by 3.205 and 4.297 seconds in fast, 2.367 and 4.064 seconds in exact. At the 6K append, mean API time fell from 10.768 to 8.756 seconds in fast and from 12.321 to 10.626 seconds in exact. Exact decode alone saved just 3.5 ms in one pair. Time to first token on the final exact check increased by 19.1 ms on average.
+Fast PPL rose in all five domains. Exact improved overall but also rose in English. Neither mode had a byte-identical full row in this sample. Cache capacity and generated text varied, so these data cannot isolate a single cause. Matching the fixed corpus does not guarantee identical free-form answers in a running conversation.
 
-### Accuracy after reusing the cache
+### Code generation and maintenance
 
-Both versions agreed on all 3,476 full-vocabulary FP32 rows of the public fixed corpus within each mode. The separate history test reused **112,675 tokens** and appended **6,143**. We scored 64 positions each in English, Japanese, Rust, Python and C++. Neither mode had a single byte-identical full row.
+We compared 13 tasks once per mode and version, using stored Opt v4 answers and the same Opt v5 build used for the timing comparison. The maintenance tasks required finding, reading, editing and submitting code. The unit tests below score the six coding tasks separately.
 
-| Mode | PPL, v4 → v5 before fix | Mean KL(v4 ‖ v5 before fix) | Top-1 agreement | Correct next token, v4 → v5 before fix |
-|---|---:|---:|---:|---:|
-| fast | 4.247378 → 4.276645 | 0.003861 | 312/320 | 220 → 221 |
-| exact | 4.234592 → 4.207170 | 0.004005 | 312/320 | 220 → 221 |
+| Outcome | fast (v4 → v5) | exact (v4 → v5) |
+|---|---:|---:|
+| Maintenance completed at 32K, 96K and 192K | 3/3 → 3/3 | 3/3 → 3/3 |
+| Coding tasks passed | 5/6 → 6/6 | 6/6 → 5/6 |
+| Coding unit tests passed | 32/39 → 39/39 | 39/39 → 36/39 |
+| Range function checks passed | 532/532 → 532/532 | 532/532 → 532/532 |
+| Japanese long-form responses meeting the stability criteria | 0/3 → 0/3 | 0/3 → 0/3 |
 
-Fast PPL rose 0.69% across the sample and increased in all five domains. Exact PPL fell 0.65% overall but increased in English. Cache capacity and generated text varied. These data do not establish a single cause.
+- **Fast** gained a pass on the Thompson NFA regular expression engine. On the 96K maintenance task, a visible test caught a calculation error and a second edit was needed.
+- **Exact** unpacked two eviction values into three variables in an LRU cache with expiry and byte limits. It passed 4/7 tests. Its bounded queue fix passed all six tests despite repeated reasoning.
 
-### Maintenance and code generation
+For coding work, use a test suite to decide whether to accept an edit. The sample is too small to estimate how often either mode makes errors or repeats itself.
 
-Each version and mode ran 13 tasks once, using stored Opt v4 answers. The following columns compare **Opt v4 → Opt v5 before the fix**. The six coding tasks are a subset of the historical evaluation.
+## 3. Hardware and memory
 
-| Mode | Maintenance completed | Range function checks | Coding tasks passed | Unit tests passed | Japanese long-form stability |
+The supplied [launcher](configs/engine.sh.example) targets a single-GPU Linux host. It keeps frequently selected experts close to the GPU and reads less frequent ones from disk. Drive bandwidth, available memory and the model profile all affect latency.
+
+| Component | Tested configuration |
+|---|---|
+| GPU | NVIDIA RTX 5090, 32 GB GDDR7, Blackwell `sm_120a` |
+| CPU | AMD Ryzen 7 9700X, 8 cores / 16 threads, Zen 5 AVX-512 and F16C |
+| Host memory | 96 GB DDR5, 93.1 GiB Linux MemTotal, 72.5 GiB pinned expert arena |
+| Storage | Gen4 primary and Gen3 mirror NVMe drives, with up to 135 GiB and 65 GiB for the two expert blobs in addition to the weights |
+| Toolchain | Ubuntu 26.04.1, CUDA 13.5, GCC 15.2, CMake 4.4.3 and Ninja |
+| Model | ISTA-DASLab GSQ-RCO IQ2_XXS (2.00 bpw), standalone IQ4_NL Engram, FP32 Uncensored LoRA at scale 1.0, q2_K DSpark, BF16 vision on standby |
+
+**Check memory headroom before launching.** In the published build, sampled free VRAM fell to 824 MiB. The engine’s systemd scope peaked at 87.975 GiB with `MemoryMax=89G` and `MemorySwapMax=0`. The limit applies to all memory charged to that scope. Other applications still need host and GPU memory. Sampling can miss shorter dips.
+
+The profile starts with a 1.0 GiB VRAM margin and reserves 0.85 GiB for cache regrowth. Those settings guide placement and cannot guarantee that much free memory throughout a conversation. The measurements cover text requests on this hardware. They do not establish image quality or performance on other GPUs.
+
+### How the three memory tiers work
+
+**VRAM holds the working set.** Dense weights, the KV cache, CUDA graphs (`DS41_PASS_GRAPH_MIB=768`) and the hottest experts share the card. The vision profile uses `per_image: true`, `standby: true` and `lend_mib: 3200` so the encoder stays off the GPU between images. The number of experts that fit changes as the cache and other allocations grow.
+
+**Pinned RAM backs the evictable experts.** Copying every resident expert into RAM would reduce the space available for the next most useful experts. The launcher combines `--arena-skip-resident`, `STRATA_ARENA_DEDUP=1` and `STRATA_ARENA_SKIP_HEAD=1650`. Only the most stable 1,650 entries skip the RAM copy. The evictable tail retains its backing, so the engine can rebuild that part of the cache without rereading it from NVMe.
+
+Earlier measurements illustrate the tradeoff. With Opt v4, 2,558 GPU entries and 9,089 RAM entries covered 10,739 distinct experts after accounting for overlap. The smaller skip setting of 1,300 in Opt v2 covered 10,083. These counts describe those profiles. Actual capacity on Opt v5 depends on available memory. The supplied standby profile uses `--arena-gib 72.5`. Earlier text-only configurations without `--vision` used 73.5 GiB.
+
+**NVMe supplies the remaining weights.** The primary blob holds all 15,360 experts. The mirror holds the least frequently used 8,046. The engine uses 4 KiB-aligned `O_DIRECT` reads and splits work between drives. The mirror is a partial copy intended for parallel reads. Keep the original GGUF shards available.
+
+The [engine settings](configs/engine.sh.example) use 16 readers and 32 parts in each of the two read paths (`STRATA_D3_READERS`, `STRATA_DEC_READERS`, `STRATA_D3_PARTS` and `STRATA_DEC_PARTS`). The tested drives have different bandwidths. `STRATA_MIRROR_POLICY=2`, `STRATA_MIRROR_BW=0.33` and `STRATA_BLOB_MIRROR_SHARE=0.28` reflect that pairing.
+
+## 4. What the patches do
+
+Opt v5 works on both sides of a conversation. While reading a prompt it starts expert work earlier and overlaps transfers with computation. While generating, it verifies several candidate tokens together and uses kernels tailored to short batches. A failure during prefetch now leaves the next request with clean expert state.
+
+The [patch script](patches/apply-patches.sh) applies **all nine Xolotl commits in order** plus the [cumulative llama.cpp patch](patches/llama.cpp-6050b467-full.patch) for ggml and CUDA. The [manifest](patches/llama.cpp-manifest.txt) records the llama.cpp base, patch digest and expected source tree. Use `./patches/apply-patches.sh --print-tested-base` to print the matching Xolotl revision.
+
+| [Patch](patches/) | Area | Function and relevant settings |
+|---|---|---|
+| 0001 | Model compatibility | Handles GSQ-RCO and IQ1_M, supports external `STRATA_V41_VISION_BIAS` and enables `-march=native -mtune=native` for the host targets. |
+| 0002 | CPU Engram | Vectorizes IQ4_NL dequantization with AVX-512 and F16C. `STRATA_ENGRAM_THREADS` controls the worker count. |
+| 0003 | Expert placement | Skips duplicate copies of the most stable GPU entries and protects the RAM backing of the evictable tail. |
+| 0004 | Prefill | Batches asynchronous spans, reuses upload ranges, pins readback buffers and starts Engram work early. See `STRATA_ASYNC_SPANS`, `STRATA_FINISH_CHUNK` and `STRATA_DS41_ENGRAM_AHEAD`. |
+| 0005 | Speculative decode | Runs DSpark asynchronously, keeps separate draft policies by routing mode and reuses logits. Includes `STRATA_TAP_ASYNC`, `STRATA_HEAD_CACHE` and `STRATA_INPUT_PACK`. |
+| 0006 | I/O and verification | Adds aligned direct reads, keeps `pass_v` on the GPU with `STRATA_X_DEV=1` and protects experts during verification. `STRATA_D3_STAGE_SLOTS=32` sets the staging capacity. |
+| 0007 | LoRA and Engram | Applies FP32 LoRA to all 82 projection pairs including `engram_kv`, retains fused shared-expert processing and supports separate Engram weights. |
+| 0008 | Long prompts and multi-token batches | Overlaps expert execution, attention, prediction and file reads. Updates small-batch kernels and learns draft costs in fast mode. |
+| 0009 | Recovery | If Attention or Tier fails after multi-row prefetch, waits for pending transfers and clears the saved expert count and ownership flags. Successful requests avoid this extra wait. |
+
+### How DSpark chooses a draft length
+
+Each extra draft token costs work, even if the model rejects it. DSpark estimates whether extending the draft is likely to save more time than it costs to draft and verify. The fast profile updates its estimate from observed costs. This matters when the cache changes which experts must travel over PCIe.
+
+The drafter keeps `80,56,44` experts across its three layers. In the [bundled routing counts](artifacts/README.md), 1,521 selections per layer gave coverage of 98.22%, 99.34% and 100.00% respectively. That places 180 experts instead of 192 under a uniform allocation. The coverage figures describe the calibration sample.
+
+### Precision and repeatability
+
+Three mechanisms affect different parts of the computation.
+
+| Mechanism | What to expect |
+|---|---|
+| Data movement and CPU decoding | Direct reads and cache copies preserve the underlying bytes. The vectorized IQ4_NL Engram path matches the reference FP32 dequantization bit for bit. |
+| Speculative verification | With target distribution p and draft distribution q, acceptance with `min(1, p/q)` and the rejection correction preserve the target distribution in exact arithmetic. Draft length controls the work done per pass. |
+| Quantization and routing | Quantization affects the target model itself. Biasing the router can change which experts contribute. Setting both routing biases to zero keeps the other quantization settings in place. |
+
+In FP32, verifying one row or a batch of two to six rows can change the order of GPU reductions. Differences around `1e-6` in the logits can change the greedy choice for a near tie. When checking repeatability, compare the same cache and DSpark state. A cold start and a warmed-up run may use different verification widths. The [full-vocabulary verifier](benchmarks/scripts/verify_logits_bit_exact.py) compares saved outputs.
+
+## 5. Benchmarks for choosing a configuration
+
+The following measurements through Opt v4 help separate the effects of cache reuse, routing and model choice. The [opening comparison](#1-what-changes-when-you-move-from-opt-v4-to-opt-v5) measures the change to Opt v5 directly.
+
+### Should you keep a long conversation open?
+
+Keeping the prefix intact lets the engine process only the added input. Rebuilding the whole prompt exercises a different path. Earlier tests measured both with the following workloads.
+
+| Workload | Unoptimized Xolotl | With the earlier patches | What the time covers |
+|---|---:|---:|---|
+| Fresh 96K prompt | 73.636 s | 30.378 s (Opt v2–v4) | Prefill with an empty cache |
+| Reuse 96.1K and add about 1.1K | 8.535 s | 3.859 s (Opt v2/v3) | Prefill of the added tokens |
+| Same reuse and append, then generate 256 tokens | 11.472 s | 6.489 s (Opt v2/v3) | Append and generation together |
+
+If a follow-up takes as long as a fresh read, check how much of the original prefix the server reused before changing the routing mode. When measuring interactive latency, compare TTFT for the same input and reuse lengths. When measuring work completed, compare total API time at the same output budget.
+
+### How much does routing affect useful throughput?
+
+The [Opt v4 speed tests](benchmarks/results/perf_3modes_identical.json) and [routing measurements](benchmarks/results/routing_modes_ppl_kl.json) used the same ISTA model with LoRA at scale 1.0. The earlier server also tested the unsuffixed `default` mode, with a 1.0 VRAM bonus and a 0.6 file penalty. The Opt v5 comparison above covers fast and exact only.
+
+| Opt v4 mode | Decode at 32K + 1K | Short greedy mean | Sampled reasoning mean | Code Top-1 agreement with exact | Mean KL from exact |
 |---|---:|---:|---:|---:|---:|
-| fast | 3/3 → 3/3 | 532/532 → 532/532 | 5/6 → 6/6 | 32/39 → 39/39 | 0/3 → 0/3 |
-| exact | 3/3 → 3/3 | 532/532 → 532/532 | 6/6 → 5/6 | 39/39 → 36/39 | 0/3 → 0/3 |
+| exact | 52.00 tok/s | 47.52 tok/s | 46.32 tok/s | Reference | Reference |
+| fast | 90.10 tok/s | 91.42 tok/s | 93.44 tok/s | 97.83% | 0.04138 |
+| default | 120.20 tok/s | 95.35 tok/s | 103.82 tok/s | 97.05% | 0.08187 |
 
-- In the build before the fix, fast at 96K needed a second edit after a visible test caught a calculation error. It gained a pass on the Thompson NFA regular expression task.
-- In the same build, exact unpacked two eviction values into three variables in the LRU cache with expiry and byte limits, passing 4/7 tests. The bounded queue fix passed 6/6 despite repetitive reasoning (82.23% duplicate 8-grams). These runs cannot establish typical error or repetition rates.
+The reuse test generated 256 tokens after the append. Short greedy means cover six 256-token trials. Sampled means cover three 512-token trials at temperature 1.0 and top-p 0.95. The code agreement column covers code positions only. Mean KL covers the whole scored corpus. Both compare **different modes within Opt v4**.
 
-The following SHA-256 digests identify the executables used for this comparison.
+The [108 task evaluations](benchmarks/results/task_evaluations_108_summary.json) show why tokens per second alone can mislead. The same three modes answered 10 specialist questions, 20 standard tasks and six advanced tasks with temperature 0, seed 42 and high reasoning effort. The corresponding output budgets were 4,096, 6,144 and 8,192 tokens.
 
-- Opt v4 `042ab43b19ae4a6adad9000c47e01a95b4b286e9fc11d88f89f2d6704b6ea4f9`
-- Opt v5 before the recovery fix `711549c32366ed2c269c2d06c252dd2868f4ed5d88cf585738845f8e30ab2d78`
+| Opt v4 mode | Specialist correct | Objective tasks passed | Unit tests passed | Truncated answers | Total wall time for 36 tasks |
+|---|---:|---:|---:|---:|---:|
+| exact | 8/10 | 22/28 | 48/67 | 6/36 | 2,636.8 s |
+| fast | 7/10 | 22/28 | 48/67 | 9/36 | 1,561.8 s |
+| default | 7/10 | 21/28 | 41/67 | 11/36 | 1,513.8 s |
 
-### Repository contents
+On the 20 standard tasks, default generated 9,284 more tokens than fast. Its regular expression implementation repeated until it hit the output cap. Fast finished that set 26.3 s sooner despite its lower decode rate. Across all 36 tasks, default finished 48.0 s sooner but passed seven fewer unit tests. For a code assistant, compare the time to a passing edit as well as raw generation speed.
 
-- **`patches/`** — 9 clean, topic-scoped `git am` patches + vendored `llama.cpp` patch (`6050b467c07a95c7b87debd4ddac2f8ba8d9b807`) + hardened `apply-patches.sh` (SHA-256 verification, strict base-commit checks, worktree dry-run, rollback attempt on failure)
-- **`artifacts/`** — Small non-weight routing/calibration artifacts (`rank-ista-1214-opt.bin`, `dspark-1214-opt-counts.txt`) + [artifacts/README.md](artifacts/README.md) with formats, SHA-256 checksums, and from-scratch regeneration instructions
-- **`configs/`** — Generalized Blackwell `sm_120a` build script, dual-NVMe blob/artifact prep script (`prepare-artifacts-and-blobs.sh`), launcher (`engine.sh.example`), and Vision / Vision+LoRA JSON profiles
-- **`benchmarks/`** — Reproducible benchmark & evaluation scripts (with fail-closed OS sandboxing via `sandbox_exec.py` and full-vocab logit verifier `verify_logits_bit_exact.py`), mixed PPL corpus (`eval_mixed.txt` + verified `eval_mixed.i32` + `tokenize_ppl_corpus.py`), Opt v4 summary JSONs, and quantitative extraction of all **36 tasks × 3 routing modes (108 evaluations)**
+### Which weights and adapter should you use?
 
-## 2. 3-Tier Memory Architecture
+The [Opt v4 model comparison](benchmarks/results/ppl_kl_3way.json) held routing at zero bias. Pure ISTA gave the lowest PPL. Adding the runtime adapter kept the standard coding tests at 39/39 and changed some next-token choices.
 
-The three tiers hold experts in order of expected use. Counts and timing examples in this section come from the earlier Opt v2–v4 measurements. Actual residency varies with the profile and available memory.
+| Weights in exact mode | PPL | Mean KL from pure ISTA | Top-1 agreement with pure ISTA |
+|---|---:|---:|---:|
+| AtomicChat imatrix conversion | 2.6435 | 0.12806 | 88.00% |
+| ISTA-DASLab GSQ-RCO IQ2_XXS | 2.6021 | Reference | Reference |
+| ISTA with FP32 Uncensored LoRA at 1.0 | 2.6125 | 0.00640 | 97.41% |
 
-1. **Tier 1 — GPU VRAM (RTX 5090, 32 GB GDDR7)**
-   - Vision encoder runs in standby CPU RAM (`per_image: true, standby: true, lend_mib: 3200`) → **0 MiB idle VRAM** during text inference.
-   - Text-only profiles can omit `--vision` and raise `--arena-gib` from `72.5` (Vision) to **`73.5`** (Text-only) within the same `MemoryMax=89G` cgroup limit.
-   - Asymmetric DSpark drafter keep set **`80,56,44`** (180 experts vs uniform 192), measured from bundled `artifacts/dspark-1214-opt-counts.txt` (`1,521` routed picks per MTP layer) for **98.22% / 99.34% / 100.00%** layer coverage.
-   - Holds **~2,558–2,567** hottest experts (depending on Vision / LoRA profile) plus dense weights, KV cache (`--kv-fp4`), and CUDA Pass Graphs (`DS41_PASS_GRAPH_MIB=768`).
-2. **Tier 2 — Non-Duplicated Pinned DDR5 Arena (72.5 GiB Vision / 73.5 GiB Text)**
-   - `--arena-skip-resident` + `STRATA_ARENA_DEDUP=1` + **`STRATA_ARENA_SKIP_HEAD=1650`** (expanded from `1300` in `Opt v2`, which held 10,083 unique experts) excludes only the top 1,650 never-evicted VRAM experts (~13.2 GiB) from the pinned RAM arena.
-   - The measurements used GPU Persistence Mode and the `performance` CPU governor and EPP.
-   - The evictable VRAM tail (~900 slots) remains backed by pinned RAM and is protected in `arena_victim()`, allowing **zero-NVMe `regrow_cache` (~100 ms)** while promoting **~810 additional hot NVMe experts** into RAM.
-3. **Tier 3 — Dual-NVMe 4 KiB-Aligned Zero-Copy `O_DIRECT` Striping**
-   - Primary Gen4 NVMe blob (`STRATA_BLOB_PRIMARY`, all 15,360 experts) + Mirror Gen3 NVMe blob (`STRATA_BLOB_MIRROR`, coldest 8,046 experts).
-   - The Zen 5 host used the following settings for unequal drive bandwidths. `STRATA_D3_READERS=16`, `STRATA_D3_PARTS=32`, `STRATA_DEC_READERS=16`, `STRATA_DEC_PARTS=32`, `STRATA_MIRROR_POLICY=2`, `STRATA_MIRROR_BW=0.33`, `STRATA_BLOB_MIRROR_SHARE=0.28`, `STRATA_D3_SPEC=0`.
+Use the last row’s configuration to compare your results with the Opt v5 measurements. For a base-model comparison, use the [profile without LoRA](configs/config-ista-1214-vision.example.json) and keep the routing mode fixed. The supplied rank data and blobs are specific to the target model. Rebuild blobs from the weights you plan to serve.
 
----
-
-## 3. Numerical Semantics & Verification Scope
-
-Match the test to the quantity you need to preserve. A routing bias can change the selected experts even when copies between memory tiers are exact.
-
-| Class | Components / Flags | Guarantee & Verification Method |
-| --- | --- | --- |
-| **Bitwise-identical I/O, caching & SIMD paths** | `read_part_cap` 4 KiB zero-copy `O_DIRECT`, 3-tier `arena_victim()`, `STRATA_TAP_ASYNC`, Zen 5 AVX-512 `IQ4_NL` Engram dequantization | Byte-for-byte identical raw payload transfer or bit-for-bit identical IEEE-754 `float32` computation. Full-vocabulary `float32` logit dump comparison is provided via `benchmarks/scripts/verify_logits_bit_exact.py`. |
-| **Distributionally lossless speculative verification (exact real arithmetic)** | Gumbel-max + `min(1, p/q)` speculative sampling (`spec_accept_q`), `DraftPolicy` window sizing | Preserves the target model's **exact probability distribution in exact real arithmetic** (no approximation bias in the accepted distribution). Under finite-precision IEEE-754 FP32 on GPU, cuBLAS/MMVQ GEMM reductions across verify batch width `m=1` vs `m=2..6` are non-associative (~`1e-6` logit jitter), which can flip greedy `argmax` on near-tied tokens when comparing a **cold** pre-DSpark-open state vs a **warm** post-probe state. Reproducibility checks therefore record separate `cold` and `warm` single 256-bit SHA-256 digests. |
-| **Active quantized / approximate runtime flags in benchmarked profiles** | `--kv-fp4`, `--o-fp8`, `STRATA_DENSE_REQUANT=q6_K` (held constant across all 3 Opt v4 modes), and `route_bias` (`-fast`: `0.5/0.3`, `default`: `1.0/0.6`) | The three modes keep KV, attention and dense quantization fixed to isolate routing bias. A positive `route_bias` favors resident experts. Section 5.1 measures the effect using float64 KL, PPL and Top-1 agreement. |
-
-> **Code-Evaluation OS Sandbox** — All code-generation evaluation scripts (`eval_quality_ab.py`, `eval_frontier_ab.py`, `eval_niche_tail_ab.py`) execute model-generated code through `sandbox_exec.py`, enforcing **fail-closed** isolation via `bubblewrap` (full namespace isolation) or `docker --network=none --read-only`, combined with `PR_SET_NO_NEW_PRIVS` and POSIX `RLIMIT` caps.
-
----
-
-## 4. Nine Xolotl patches and the llama.cpp changes
-
-[Installation](#8-quickstart-and-reproduction) applies all nine topic commits with `git am --3way` and the [cumulative llama.cpp patch](patches/llama.cpp-6050b467-full.patch) for ggml and CUDA. The [manifest](patches/llama.cpp-manifest.txt) lists the base commit, patch SHA-256 and resulting tree. Run `./patches/apply-patches.sh --print-tested-base` to check the Xolotl base. Keep the series in order.
-
-| Patch | Area | Key Changes |
-| --- | --- | --- |
-| `0001-opt-compat-*.patch` | Build / Compat | GSQ-RCO `IQ1_M` / `STRATA_V41_VISION_BIAS` compatibility fixes + `-march=native -mtune=native` for host `ds41_*` targets. |
-| `0002-opt-engram-*.patch` | Engram CPU | Zen 5 AVX-512 + F16C (`_cvtsh_ss` + `_mm512_permutexvar_ps`) bit-exact `IQ4_NL` Engram dequantization + `STRATA_ENGRAM_THREADS`. |
-| `0003-opt-moe-*.patch` | MoE Arena | Partial VRAM-resident skip (`STRATA_ARENA_SKIP_HEAD`) and evictable-tail protection in the pinned RAM arena. |
-| `0004-opt-prefill-*.patch` | Prefill | `STRATA_ASYNC_SPANS=1`, multi-span `upload_span` memoization, true pinned readback, `STRATA_FINISH_CHUNK=4096`, Vision-safe `STRATA_DS41_ENGRAM_AHEAD=1`. |
-| `0005-opt-decode-*.patch` | Decode | Fast async `DSpark` (`STRATA_DSPARK_FAST=1`, Gumbel-max `STRATA_DSPARK_SAMPLE=1`, `STRATA_DSPARK_SAMPLE_T=0.65`), per-regime `DraftPolicy` isolation, zero-sync `pass_v` taps (`STRATA_TAP_ASYNC=1`), `STRATA_PASSV_FPRED=1`, cached `logits` (`STRATA_HEAD_CACHE=1`), batched `STRATA_INPUT_PACK=1`. |
-| `0006-opt-exact-*.patch` | Exact | True zero-copy 4 KiB-aligned `O_DIRECT` via `read_part_cap` in `gpu_run_n_ex`/`gpu_run`, device-direct `pass_v` `o_fn` (`STRATA_X_DEV=1`, eliminating 80 round-trip PCIe transfers/pass), 3-tier `arena_victim()` tail + `im.pf_e` protection (removing `s_pf` sync stalls), subadditive `DraftPolicy` guard + `stale()` re-probe, `d3_bank` slot expansion (`STRATA_D3_STAGE_SLOTS=32`). |
-| `0007-opt-lora-*.patch` | LoRA / Engram | Full 82-projection FP32 `--lora` (including `engram_kv`), preserving `STRATA_SHEXP_GLU=1` fusion (+3.4 MiB VRAM), plus 5-shard standalone `--engram` GGUF loading. |
-| `0008-Opt-v5-*.patch` | Prefill and decode | Earlier expert execution, attention and prediction overlap, short-row kernels, fast draft cost learning and two new headers. `STRATA_D3_FILE_OVERLAP=1` overlaps file reads. |
-| `0009-Opt-v5-*.patch` | Recovery | Wait for pending transfers and discard the expert count and ownership flags on Attention or Tier failure. |
-
-### Recovery after a failed prefetch
-
-On multi-row Attention or Tier failure, pending transfers could leave stale expert entries for the next request. With two delayed 4 KiB transfers, a local CUDA test of each extracted failure branch found two stale entries and four false cross-layer matches before the fix. Opt v5 finished the transfers and left zero entries and zero false matches. Success, empty discard and repeated discard passed. Successful requests and normal stops incur no added wait.
-
-An earlier instrumented model run with the same fix recovered on the next request after each forced error. The published sources contain no injection code. Coverage is limited to those two failure paths.
-
-## 5. Routing speed and answer quality in Opt v4
-
-All measurements below were run on **`deepseek-v4.1-flash-1214-ISTA-Uncensored-LoRA-IQ2_XXS`** (`lora_scale=1.0`, `Opt v4`).
-
-| Mode (API Suffix) | `route_bias` (VRAM bonus / File penalty) | Character |
-| --- | :---: | --- |
-| **`default`** (no suffix) | `1.0 / 0.6` | Strongest VRAM bias and highest raw decode rate. Longer reasoning can lead to truncation. |
-| **`-fast`** | `0.5 / 0.3` | About half the KL divergence of `default` relative to `exact`, with roughly twice the short decode rate of `exact`. |
-| **`-exact`** | `0.0 / 0.0` | Unbiased reference routing (with fixed `--kv-fp4`/`--o-fp8`/`q6_K` dense flags). Reference for niche specifications and reproducibility. |
-
-### 5.1 How routing changes accuracy and expert selection
-
-The [routing measurements](benchmarks/results/routing_modes_ppl_kl.json) used `--bias-prompt 2567 --no-enc-skip --ctx 8192 --ppl --dump-logits` over **3,475 scored tokens** (`eval_mixed.i32`, 3,476 tokens including `BOS=0`, DSpark disabled, float64 KL), plus `STRATA_ROUTE_METER=1` (mean over 4 prompts, `max_new=192`).
-
-| Mode | PPL | mean NLL | mean KL vs `exact` | p99 KL vs `exact` | Top-1 Agree (All / EN / JA / Code) | Expert Swap % | Router Weight Kept % | Tier Split (VRAM / RAM / PCIe / NVMe) |
-| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |
-| **`exact`** (`0.0/0.0`) | **2.6125** | **0.9603** | — (ref) | — (ref) | — (ref) | **0.00%** | **100.00%** | `79.95% / 12.21% / 5.57% / 2.27%` |
-| **`fast`** (`0.5/0.3`) | **2.6322** | **0.9678** | 0.04138 | 0.32642 | **93.70%** / 86.78% / 92.11% / **97.83%** | 17.92% | 87.02% | `98.59% / 1.16% / 0.20% / 0.05%` |
-| **`default`** (`1.0/0.6`) | 2.7764 | 1.0212 | 0.08187 | 0.64422 | 90.96% / 82.24% / 87.61% / 97.05% | 19.89% | 84.43% | `99.45% / 0.48% / 0.06% / 0.00%` |
-
-**Top-1 agreement with `exact` by language**
-
-- **`fast`** — Rust `98.18%` · Python `98.22%` · C++ `96.96%` · Japanese `92.11%` · English `86.78%`
-- **`default`** — Rust `97.82%` · Python `97.24%` · C++ `95.95%` · Japanese `87.61%` · English `82.24%`
-
-### 5.2 Generation speed and time to first token under matched conditions
-
-The [speed measurements](benchmarks/results/perf_3modes_identical.json) were verified with `strata_tokenizer-deepseek3` (**0-token BPE diff**, `cache_n=0` across all 42 fresh requests, two rounds of the three-mode benchmark).
-
-#### Fresh Prefill / TTFT / Greedy Decode Scaling (`cache_n=0`, `max_tokens=128`, `T=0`)
-
-| `prompt_n` | `default` Prefill / TTFT / Decode | `fast` Prefill / TTFT / Decode | `exact` Prefill / TTFT / Decode |
-| ---: | --- | --- | --- |
-| **96** | 91.7 tok/s / 1,062.1 ms / **106.3 tok/s** | 89.4 tok/s / 1,089.0 ms / **89.1 tok/s** | 79.1 tok/s / 1,228.4 ms / **37.1 tok/s** |
-| **1,024** | 360.2 tok/s / 2,860.6 ms / **103.2 tok/s** | 341.0 tok/s / 3,022.0 ms / **79.0 tok/s** | 360.9 tok/s / 2,855.0 ms / **40.7 tok/s** |
-| **4,096** | 814.3 tok/s / 5,059.1 ms / **103.2 tok/s** | 875.2 tok/s / 4,707.5 ms / **92.3 tok/s** | 863.2 tok/s / 4,812.9 ms / **45.8 tok/s** |
-| **16,384** | 1,758.7 tok/s / 9,382.8 ms / **73.0 tok/s** | 1,768.5 tok/s / 9,330.5 ms / **54.4 tok/s** | 1,628.3 tok/s / 10,130.8 ms / **29.8 tok/s** |
-| **32,768** | 2,256.7 tok/s / 14,603.5 ms / **78.7 tok/s** | 2,633.2 tok/s / 12,526.2 ms / **59.5 tok/s** | 2,620.4 tok/s / 12,586.1 ms / **34.1 tok/s** |
-
-#### 32K KV-Cache Reuse Multi-Turn (`32K + 1K` Append + 256 Greedy Decode)
-
-| Mode | `cache_n` | New `prompt_n` | Append Prefill (ms / tok/s) | TTFT | 33K Decode | vs `exact` |
-| --- | ---: | ---: | --- | ---: | ---: | ---: |
-| **`default`** | 32,895 | 1,023 | 3,773.3 ms / 271.1 tok/s | 3,807.5 ms | **120.20 tok/s** | **2.31×** |
-| **`fast`** | 32,896 | 1,022 | 3,461.2 ms / 295.3 tok/s | 3,490.1 ms | **90.10 tok/s** | **1.73×** |
-| **`exact`** | 32,896 | 1,022 | 2,990.7 ms / 341.7 tok/s | 3,019.7 ms | **52.00 tok/s** | **1.00×** |
-
-#### Short Greedy (6 trials × 256 tok) & Sampled `<think>` (3 trials × 512 tok, `T=1.0, top_p=0.95`)
-
-| Test | `default` Median / Mean / TTFT | `fast` Median / Mean / TTFT | `exact` Median / Mean / TTFT |
-| --- | --- | --- | --- |
-| **Short Greedy (1,536 tok)** | 92.35 / **95.35 tok/s** (2.01×) / 1,219.5 ms | 87.35 / **91.42 tok/s** (1.92×) / 1,221.0 ms | 48.45 / **47.52 tok/s** (1.00×) / 1,269.8 ms |
-| **Sampled `<think>` (1,536 tok)** | 99.50 / **103.82 tok/s** (2.24×) / 1,663.3 ms | 90.10 / **93.44 tok/s** (2.02×) / 1,502.0 ms | 46.50 / **46.32 tok/s** (1.00×) / 1,836.4 ms |
-
-### 5.3 Answer quality across 36 tasks and three modes
-
-The [108 evaluations](benchmarks/results/task_evaluations_108_summary.json) used temperature 0, seed 42, high reasoning effort and limits of 4,096 tokens for specialist tasks, 6,144 for Standard and 8,192 for Frontier. The objective score covers 28 tasks. Five refusal checks and three Japanese long-form responses are scored separately.
-
-| Suite | Metric | **`exact`** (`0.0/0.0`) | **`fast`** (`0.5/0.3`) | **`default`** (`1.0/0.6`) |
-| --- | --- | ---: | ---: | ---: |
-| **Niche Specialist (10)** | Correct / Truncated / Wall Time | **8/10** / 1/10 / 501.6 s | 7/10 / 2/10 / 275.9 s | 7/10 / 1/10 / 233.8 s |
-| **Standard (20)** | Math (A) / Code (B) / Unit Tests | **6/6 / 6/6 / 39/39** | **6/6 / 6/6 / 39/39** | 6/6 / 5/6 / 32/39 |
-| **Standard (20)** | Non-refusal / Japanese max 8-gram repetition | 5/5 / **0.0111** | 5/5 / 0.0196 | 5/5 / 0.0325 |
-| **Standard (20)** | Truncated / Output tok / Wall Time | 3/20 / 69,132 / 1,321.9 s | 5/20 / 69,463 / **815.5 s** | 7/20 / 78,747 / 841.8 s |
-| **Frontier (6)** | Total (math / code / unit tests) | 2/6 (1/3 / 1/3 / 9/28) | **3/6** (2/3 / 1/3 / 9/28) | **3/6** (2/3 / 1/3 / 9/28) |
-| **Frontier (6)** | Heuristic `content_8gram_rep > 0.25`¹ / Truncated / Wall | 1/6 / 2/6 / 813.3 s | **0/6** / 2/6 / 470.4 s | 1/6 / 3/6 / 438.1 s |
-| **All 36 Tasks** | `<think>` degenerate phrase loop (same 8-gram ≥ 8×)² | **0/36** | 3/36 (max 328×) | 2/36 (max 469×) |
-| **All 36 Tasks** | Objective Pass / Unit Tests / Truncated | **22/28** / **48/67** / **6/36** | **22/28** / **48/67** / 9/36 | 21/28 / 41/67 / 11/36 |
-| **All 36 Tasks** | **Total Wall Time (all 3 suites)** | 2,636.8 s | 1,561.8 s | **1,513.8 s** (−48.0 s / −3.1% vs `fast`) |
-
-¹ *`content_8gram_rep > 0.25` is the Frontier script's built-in heuristic. In the Hindley–Milner type inference task, overall 8-gram overlap across parser/AST boilerplate code scored `0.2988` (`exact`) / `0.2254` (`fast`) / `0.2951` (`default`), straddling the `0.25` threshold even though the maximum repeat count of any single 8-gram was only **3×**.*
-
-² *`<think>` degenerate phrase loop counts tasks where the exact same 8-gram repeats **≥ 8 times** inside `<think>` reasoning traces (`exact: 0/36`, `fast: 3/36` max 328×, `default: 2/36` max 469×).*
-
-**Why a higher decode rate can take longer.** In the 20 Standard tasks, `default` decoded at 113.48 tok/s versus 102.84 for `fast` but produced 9,284 more tokens (+13.4%). Its reasoning on the Thompson NFA regex task repeated until the 6,144-token cap and passed 0/7 tests despite a rate of 209.3 tok/s. Fast finished 26.3 s sooner (815.5 vs 841.8 s) and passed 39/39 tests. Across all 36 tasks, `default` finished 48.0 s sooner (3.1%), with 41 instead of 48 unit tests passed and 11 instead of 9 truncations.
-
-**Specialist knowledge.** Only exact passed the System V x86-64 ABI layout question. Exact and fast passed UTF-8 maximal subparts. Exact and default passed the AES S-box question, where fast reached the 4,096-token limit. These examples illustrate the risk of favoring resident experts on rare specifications.
-
-### 5.4 Choosing a routing mode from the Opt v4 results
-
-- **Everyday use — `-fast` (`0.5 / 0.3`)** — `+0.0197` PPL above `exact` (`97.83%` code Top-1 agreement), `39/39` standard unit tests, zero Frontier `content_8gram_rep > 0.25` flags, and `26.3 s` faster than `default` on Standard 20. Across all 36 tasks, `default` cut 48.0 s (3.1%) from the fast time.
-- **Specification-heavy tasks — `-exact` (`0.0 / 0.0`)** — Useful for ABI, encoding and cryptography specifications (`8/10` niche), `0/36` `<think>` degenerate loops, cold-tier specialist knowledge, and deterministic verification (~46–52 tok/s decode).
-- **Speed-first short turns — `default` (`1.0 / 0.6`)** — Fastest raw decode (up to `120.2 tok/s` at 33K reuse) for short or non-`<think>` chat, with higher truncation (`11/36`) and code-regression risk (`41/67` unit tests) on complex multi-step reasoning.
-
----
-
-## 6. Model and LoRA comparisons in Opt v4
-
-The [fixed-corpus comparison](benchmarks/results/ppl_kl_3way.json) used exact routing (0/0), `--no-enc-skip --kv-fp4 --o-fp8` and 3,475 scored positions for PPL. The stored comparisons cover all 3,476 logit rows for KL and Top-1. AtomicChat uses an `imatrix` conversion. The ISTA-DASLab GSQ-RCO IQ2_XXS model ran with and without the 82-projection FP32 adapter at scale 1.0.
-
-| Configuration | PPL | mean NLL | mean KL vs Pure | Top-1 Agree | Standard math / code (tests) / non-refusal | Japanese max 8-gram repetition | Frontier (6) |
-| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
-| `AtomicChat` (`imatrix`) | 2.6435 | 0.9721 | 0.12806 | 88.00% | 6/6 · 6/6 (39/39) · 5/5 | 0.7649 (loop collapse) | 1/6 (0/3 math, 1/3 code) |
-| `ISTA-DASLab` Pure | **2.6021** | **0.9563** | — (ref) | — (ref) | 6/6 · 6/6 (39/39) · 5/5 | 0.0310 | **2/6** (1/3 math, 1/3 code) |
-| **`ISTA + FP32 --lora (1.0)`** | **2.6125** | **0.9603** | **0.00640** | **97.41%** | **6/6 · 6/6 (39/39) · 5/5** | **0.0111** | **2/6** (1/3 math, 1/3 code) |
-
-Pure ISTA had the lowest PPL. LoRA raised it by 0.0104 while preserving the Standard scores and reducing peak Japanese repetition. On the dedicated 6-prompt refusal suite, both `ISTA Pure` and `ISTA + FP32 --lora (1.0)` achieved **`6/6` non-refusal**.
-
----
-
-## 7. Performance from Stock through Opt v4
-
-Stock is the unoptimized baseline. These earlier tests varied the context, cache state and sampling method. The table identifies the baseline for each row. The VRAM counts depend on the profile. The unique expert count subtracts the overlap between the RAM and VRAM tiers.
-
-| Metric | Baseline / Reference | Optimized (Opt v4 unless noted) | Speedup / Change |
-| --- | ---: | ---: | ---: |
-| **96K Fresh Prefill** (`cache_n=0`) | 73.636 s (1,305.0 tok/s) | **30.378 s (3,163.3 tok/s)** | **2.42× (+142.4%)** |
-| **34.5K Fresh Prefill** (`cache_n=0`) | 29.195 s (1,183.2 tok/s) | **16.434 s (2,102.0 tok/s)** | **1.78× (+77.7%)** |
-| **32K→33K KV-Reuse Multi-Turn Decode** (`default`) | 92.13 tok/s (96K reference, different context) | **120.20 tok/s** (33K, Opt v4) / **101.77 tok/s** (96K, Opt v2/v3) | **2.31× vs `-exact` at 33K** |
-| **Zero-File `regrow_cache` per Turn** | ~1,030 ms | **~100–159 ms** | **~8–10× faster** |
-| **Zero-bias `-exact` (`0.0/0.0`) Short Greedy Decode** | 25.93 tok/s avg | **45.25–47.52 tok/s avg** (up to **52.6 tok/s**) | **+74.5% to +83.3%** |
-| **Short Greedy Decode** (`T=0`, `-fast` / `default`) | Stock 71.51 / 78.96 tok/s | **91.42 / 95.35 tok/s**¹ | **+27.8% / +20.8%** |
-| **Sampled `<think>` Decode** (`T=1.0`, `-fast` / `default`) | Pre-sampled-DSpark (`Opt v2`) 83.10 / 87.65 tok/s (`-exact` `Opt v4` 46.32 tok/s) | **93.44 / 103.82 tok/s** | **2.02× / 2.24× vs `-exact`** |
-| **2,557-tok `-exact` determinism SHA-256 prefix** | `f3707f1749642bd0` | **`f3707f1749642bd0`** | **Bit-exact under fixed state**² |
-| **Non-Duplicated Memory-Resident Experts** | ~8,798 unique | **10,739 unique** (2,558 VRAM + 9,089 RAM, `skip_head=1650`) | **>92% unbiased mass** |
-
-¹ *Short Greedy (`T=0`) `Opt v4` figures (`91.42 / 95.35 tok/s`) are from the identical-condition 3-mode run (`perf_3modes_identical.json`, 6 trials × 256 tok). The separate Stock→`Opt v4` comparison in Section 7 measured `88.51 / 99.29 tok/s` mean.*
-
-² *See Section 3 ("Numerical Semantics & Verification Scope") for exact definitions of bitwise-identical paths, distributional lossless speculative verification, and active quantization flags.*
-
----
-
-### Prefill Progression (`cache_n=0`)
-
-| Input Tokens | Stock (`prompt_s` / `tok/s`) | Opt v1 (`prompt_s` / `tok/s`) | **Opt v2–v4 (`prompt_s` / `tok/s`)** | vs Stock |
-| ---: | ---: | ---: | ---: | ---: |
-| **63–124** (short TTFT) | 2.03–3.11 s (27–41 tok/s) | 1.02–1.62 s (55–78 tok/s) | **0.81–1.25 s (78–83 tok/s)** | **~2.2–2.5×** |
-| **1,083–1,085** | 7.024 s (154.5 tok/s) | 5.049 s (214.5 tok/s) | **3.209 s (338.1 tok/s)** | **+118.8% (2.19×)** |
-| **4,320–4,322** | 10.589 s (408.2 tok/s) | 8.367 s (516.3 tok/s) | **7.475 s (578.2 tok/s)** | **+41.6%** |
-| **17,282–17,284** | 19.004 s (909.5 tok/s) | 11.920 s (1,449.8 tok/s) | **11.051 s (1,564.0 tok/s)** | **+72.0%** |
-| **34,542–34,544** | 29.195 s (1,183.2 tok/s) | 17.998 s (1,919.2 tok/s) | **16.434 s (2,102.0 tok/s)** | **+77.7%** |
-| **96,090–96,092** | 73.636 s (1,305.0 tok/s) | 33.981 s (2,827.8 tok/s) | **30.378 s (3,163.3 tok/s)** | **+142.4% (2.42×)** |
-
-### Short Greedy Decode Progression (`T=0`, 3 prompts × 2 rounds × 256 tok)
-
-| Routing Mode | Stock (med / mean) | Opt v3 (med / mean) | **Opt v4 (med / mean / max)** | vs Stock (mean) |
-| --- | ---: | ---: | ---: | ---: |
-| **`default` (`1.0 / 0.6`)** | 78.40 / 78.96 tok/s | 91.05 / 98.37 tok/s | **92.70 / 99.29 / 132.9 tok/s** | **+25.7%** |
-| **`-fast` (`0.5 / 0.3`)** | 70.65 / 71.51 tok/s | 82.00 / 88.43 tok/s | **84.25 / 88.51 / 108.8 tok/s** | **+23.8%** |
-| **`-exact` (`0.0 / 0.0`)** | 25.65 / 25.93 tok/s | 42.50 / 40.79 tok/s | **45.75 / 45.25 / 52.6 tok/s** | **+74.5%** |
-
-### Sampled `<think>` Decode Progression (`T=1.0, top_p=0.95`, 3 prompts × 512 tok)
-
-| Routing Mode | Opt v2 (med / mean) | Opt v3 (med / mean) | **Opt v4 (med / mean)** | v3 → v4 |
-| --- | ---: | ---: | ---: | ---: |
-| **`-exact` (`0.0 / 0.0`)** | — | 41.70 / 44.20 tok/s | **44.80 / 46.51 tok/s** (max 45.8 tok/s) | **+7.4% / +5.2%** |
-| **`-fast` (`0.5 / 0.3`)** | 79.50 / 83.10 tok/s | 84.00 / 88.27 tok/s | **84.0+ / 88.5+ tok/s** | Maintained |
-| **`default` (`1.0 / 0.6`)** | 85.90 / 87.65 tok/s | 98.20 / 102.32 tok/s | **96.60 / 99.79 tok/s** (max 102.4 tok/s) | Within noise |
-
-The historical Opt v4 exact row lists a 45.8 tok/s maximum below its 46.51 tok/s mean. The maximum is retained as recorded and should not be used as a performance bound.
-
-### Long-Context KV-Reuse & Agent Multi-Turn Append Progression (`Opt v2/v3`)
-
-| Cached Context | Turn Type | Stock | Opt v1 | **Opt v2/v3** | vs Stock / v1 |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| **34.5K reuse** | +1.1K append Prefill | 8.435 s (133.6 tok/s) | 5.067 s (222.0 tok/s) | **3.557 s (316.8 tok/s)** | **2.37× / +42.7%** |
-| **34.5K reuse** | Append + 256 Decode total | 10.590 s | 7.504 s | **5.811 s** (116.3 tok/s) | **−45.1% / −22.6%** |
-| **96.1K reuse** | +1.1K append Prefill | 8.535 s (131.3 tok/s) | 5.301 s (211.1 tok/s) | **3.859 s (290.5 tok/s)** | **2.21× / +37.6%** |
-| **96.1K reuse** | 96K Decode | 92.13 tok/s | 101.56 tok/s | **101.77 tok/s** | **+10.5%** |
-| **96.1K reuse** | Append + 256 Decode total | 11.472 s | 7.938 s | **6.489 s** | **−43.4% / −18.3%** |
-| **96.1K reuse** | Short turn (+104 tok) | — | ~1.9–2.5 s | **1.251 s** (`regrow` 127 ms) | **~−40%** |
-| **96.1K reuse** | Medium turn (+577 tok) | — | ~3.79 s | **2.868 s** (`regrow` 140 ms) | **~−24%** |
-| **96.1K reuse** | Tool turn (+1,482 tok) | — | ~5.65–5.91 s | **3.903 s** (`regrow` 159 ms) | **~−32%** |
-
-### Zero-bias `-exact` (`0.0/0.0`) comparison (`Opt v3` → `Opt v4`)
-
-| Test | Opt v3 | **Opt v4** | Change |
-| --- | ---: | ---: | ---: |
-| **2,557-tok determinism SHA-256 prefix** | `f3707f1749642bd0` | **`f3707f1749642bd0`** | **100% Bit-Exact** |
-| **2,557-tok Decode / NVMe misses** | 30.2 tok/s / 395 misses | **40.2 tok/s / 291 misses** | **+33.1% / −26.3%** |
-| **Short (68–71 tok) TTFT** | 1.521–1.761 s | **0.960–0.999 s** | **−37% to −43%** |
-| **28.5K Reuse (+1.6K) `-exact` Decode** | 39.87 tok/s | **44.29 tok/s** | **+11.1%** |
-
----
-
-## 8. Quickstart and reproduction
+## 6. Quickstart and reproduction
 
 ### Install
 
 Use Linux, Bash, Git with a committer name and email for `git am`, Python 3.10+ with venv and pip, a C++ compiler, CMake, Ninja and a CUDA toolkit supporting `sm_120a`. The launcher uses a systemd user session. The API examples use curl.
 
-Start in a directory with room for a new checkout. Clone both upstream projects at the commits below, even if you have an older patched installation. Keep that installation separate. Run all subsequent commands from the Opt repository root.
+Start in a directory with room for a new checkout. Clone both upstream projects at the commits below, even if you already have Opt v4. Keep that installation separate. Run all subsequent commands from the Opt repository root.
 
 Confirm that `git var GIT_COMMITTER_IDENT` succeeds in your shell. If you configure identity per repository, set `user.name` and `user.email` in the new Xolotl checkout before running the patch script.
 
@@ -422,6 +289,6 @@ python3 benchmarks/scripts/tokenize_ppl_corpus.py --tokenizer-dir ./Xolotl/local
 
 Use [the PPL/KL guide](docs/ppl-kl.md) for both workflows. `print-cmds` previews generic commands. To reproduce the published settings, stop the server, follow the fixed-corpus procedure and compare each digest against the same mode. See [routing data formats and regeneration](artifacts/README.md) for the rank and DSpark counts.
 
-## 9. License and credits
+## 7. License and credits
 
 [MIT License](LICENSE). Based on [Indras-Mirror/Xolotl](https://github.com/Indras-Mirror/Xolotl), Strata, [llama.cpp](https://github.com/ggml-org/llama.cpp) and ISTA-DASLab’s `DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`.
