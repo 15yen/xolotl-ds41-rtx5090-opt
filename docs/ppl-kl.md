@@ -1,6 +1,6 @@
 # Opt v5 · PPL / KL
 
-[English setup](../README.md) · [日本語の導入手順](README.ja.md) · [Results / 測定結果](../benchmarks/results/opt-v5.md)
+[English setup](../README.md) · [日本語の導入手順](README.ja.md) · [Fixed-input results](../README.md#fixed-input-accuracy) · [測定結果](README.ja.md#固定入力での数値精度)
 
 ## Generic preview / 汎用コマンドの表示
 
@@ -57,6 +57,9 @@ The launcher uses dense q6_K and 0.85 GiB regrowth headroom. Empty `STRATA_SERVE
 
 ## Check the results / 結果の照合
 
-Compare each SHA-256 with the [published digest for the same mode](../benchmarks/results/opt-v5.md). The reference was a saved **Opt v4** dump for that mode. A fast versus exact comparison answers a different question. Each dump has 3,476 rows of 129,280 FP32 logits. The published evaluation scores PPL, KL and Top-1 on the first 3,475 rows with next-token targets. The generic `compare --tokens` command uses those positions for PPL but includes the last row for KL and Top-1 agreement.
+- fast `f3efa22ced86245040906ff6552907e6bb6547d96fa14ee9cf38dcd3edc4279a`
+- exact `4bff94f416cef5d6950518e2070acbafb491332ba5e3a45d53b9b3020e6f40f4`
 
-SHA-256 は[同じモードの公開値](../benchmarks/results/opt-v5.md)と照合します。公開時は各モードをそれぞれ **Opt v4 の同モードの保存分**と比較しました。fast と exact の相互比較ではありません。ダンプは全3,476行×129,280語の FP32 で、公開した PPL・KL・Top-1 は次トークンがある先頭3,475行で採点しました。汎用の `compare --tokens` は PPL にこの3,475行を使い、KL と Top-1 一致率には最終行も含めます。
+Compare the full-vocabulary SHA-256 for each mode with the value above and see the [fixed-input results](../README.md#fixed-input-accuracy). The reference was a saved **Opt v4** dump for that mode. A fast versus exact comparison answers a different question. Each dump has 3,476 rows of 129,280 FP32 logits. The published evaluation scores PPL, KL and Top-1 on the first 3,475 rows with next-token targets. The generic `compare --tokens` command uses those positions for PPL but includes the last row for KL and Top-1 agreement.
+
+全語彙の SHA-256 は上記のモード別の値と照合します。[固定入力での測定結果](README.ja.md#固定入力での数値精度)も参照してください。公開時は各モードをそれぞれ **Opt v4 の同モードの保存分**と比較しました。fast と exact の相互比較ではありません。ダンプは全3,476行×129,280語の FP32 で、公開した PPL・KL・Top-1 は次トークンがある先頭3,475行で採点しました。汎用の `compare --tokens` は PPL にこの3,475行を使い、KL と Top-1 一致率には最終行も含めます。
