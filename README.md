@@ -6,28 +6,45 @@ Run **DeepSeek-V4.1-Flash-1214** (763B MoE) text inference with [Xolotl](https:/
 
 ## 1. What changes when you move from Opt v4 to Opt v5?
 
-With a 96K conversation, **the first response started about eight seconds sooner** in both modes. On the long reply after a 1K append, fast gained more decode speed than exact.
+### Standard benchmarks
+
+In fast mode, the Opt v5 release increased decode speed with reasoning from **93.44 to 106.78 tok/s (+14.3%)** and prefill speed on a fresh 32K prompt from **2,633.2 to 3,307.1 tok/s (+25.6%)**.
+
+Each column shows **Opt v4 → published Opt v5**. Rates are in tok/s and time to first token (TTFT) is in seconds. We compared one [saved v4 run](benchmarks/results/perf_3modes_identical.json) with one new run of the [same benchmark](benchmarks/scripts/bench_3modes_perf.py) on a single RTX 5090 capped at 450 W.
+
+| Workload | fast | exact | default (no suffix) |
+|---|---:|---:|---:|
+| Decode with reasoning | 93.44 → 106.78 | 46.32 → 53.13 | 103.82 → 126.07 |
+| Fresh 32K prefill | 2,633.2 → 3,307.1 | 2,620.4 → 3,234.4 | 2,256.7 → 2,736.3 |
+| Fresh 32K TTFT (s) | 12.53 → 9.99 | 12.59 → 10.21 | 14.60 → 12.06 |
+| Short greedy decode | 91.42 → 105.69 | 47.52 → 51.14 | 95.35 → 109.96 |
+| Decode after adding ~1K to 32K | 90.10 → 102.40 | 52.00 → 54.20 | 120.20 → 119.30 |
+
+- For **decode with reasoning** (3 × 512 tokens, high effort, temperature 1.0, `top_p` 0.95) and **short greedy decode** (6 × 256 tokens, no reasoning, temperature 0), we divided total output tokens by total generation time for each set. In fast mode, median TTFT for short greedy replies rose by about 10 ms.
+- **Prefill** measures input processing. The fresh request read 32,768 tokens with no reuse and generated 128. TTFT runs from request submission to the first nonempty text. The greedy reply after the append was 256 tokens long. In default mode, decode slowed slightly and v5 reused one extra token. Reuse matched in fast and exact.
+
+In a separate prefill test, the Opt v5 release in fast mode processed **96,092 uncached tokens at 4,016.9 tok/s** with a one-token reply.
+
+### Loading and extending long conversations
+
+With 96K of history, **the first response started about eight seconds sooner** in fast and exact. The three follow-ups that reused the history took **3.75 s less in fast** and **3.22 s less in exact**.
+
+We compared Opt v4 with **the build just before the Opt v5 release**. The release added recovery after a failed prefetch.
 
 | 96K conversation | fast (v4 → v5) | exact (v4 → v5) |
 |---|---:|---:|
-| Initial prefill (tok/s) | 2,904 → 3,791 | 2,901 → 3,764 |
-| Time to first token (TTFT) | 34.01 s → 26.09 s | 34.05 s → 26.27 s |
-| Decode after a 1K append (tok/s) | 132.9 → 162.6 | 59.6 → 64.1 |
+| Initial prefill (98,304 in, 128 out, tok/s) | 2,904 → 3,791 | 2,901 → 3,764 |
+| Initial TTFT | 34.01 s → 26.09 s | 34.05 s → 26.27 s |
+| Decode after a 1K append (1,024 out, tok/s) | 132.9 → 162.6 | 59.6 → 64.1 |
 | Total API time for three follow-ups | 23.41 s → 19.66 s (16.02% less time) | 34.42 s → 31.21 s (9.34% less time) |
 
-On one RTX 5090, we loaded 98,304 tokens, appended 1,024 and then 6,144 tokens, and finished with a 35-token check. Each column shows the mean of two pairs run in opposite version order. **The comparison used Opt v5 just before publication. The published build adds recovery after a failed prefetch.**
+Each long-context result averages two pairs run in opposite version order. Both versions used adaptive DSpark cost learning, temperature 0 and seed 42 with reasoning off. Input, reuse and output lengths matched. **Decode here excludes the first token.**
 
-### Reading the timings
+After the 96K read, we added 1,024 tokens, then 6,144 (128 out), then a 35-token check (7 out). API time runs from submission to stream completion, excluding startup and pauses. Both orders showed overall savings, but two pairs cannot establish typical variation. Percentages use unrounded means.
 
-- **Prefill** measures how quickly the engine processes new input. **TTFT** starts when the client sends a request and ends when the first nonempty text arrives. It includes work outside prefill.
-- **Decode** is the number of output tokens after the first divided by engine generation time. The 1K append produced 1,024 output tokens, long enough for generation speed to matter.
-- **Total API time** sums the time from each follow-up request to stream completion. It excludes the initial read, server startup and pauses between requests. Output lengths for the initial read, 6K append and short check were 128, 128 and 7 tokens respectively.
+On the 6K append, fast cut API time from 10.768 to 8.756 s as decode rose from 71.33 to 86.77 tok/s. In exact mode, API time fell from 12.321 to 10.626 s, mostly because the first token arrived sooner. The decode rate rose from 34.60 to 35.73 tok/s. On the short check, exact TTFT **increased by 19.1 ms** on average.
 
-Both versions used the same input and reuse lengths, adaptive DSpark cost learning, temperature 0 and seed 42. Output token counts matched across versions. Percentages use unrounded means. The direction of the total savings held in both orders, but two pairs cannot establish normal run-to-run variation.
-
-### How context length changes the result
-
-For 32K and 192K, the follow-up was **one** 1,024-token append. Both columns below measure complete requests. The initial and follow-up output lengths were 1 and 512 tokens at 32K, and 128 and 1,024 at 192K. Compare versions within a row because the output budgets vary with the workload.
+For **32K and 192K**, we timed the initial request and a single 1,024-token append. The two replies contained 1 and 512 tokens at 32K, and 128 and 1,024 at 192K. Compare versions within each row.
 
 | History | Mode | Initial API time (v4 → v5) | 1K append (v4 → v5) | Append time saved |
 |---|---|---:|---:|---:|
@@ -35,8 +52,6 @@ For 32K and 192K, the follow-up was **one** 1,024-token append. Both columns bel
 | 32K | exact | 16.68 s → 14.22 s | 13.43 s → 12.44 s | 7.39% |
 | 192K | fast | 65.91 s → 49.87 s | 12.05 s → 10.25 s | 14.94% |
 | 192K | exact | 68.81 s → 52.07 s | 21.78 s → 19.70 s | 9.51% |
-
-The practical benefit depends on where you spend time. At 96K, fast took 10.768 → 8.756 s for the 6K append, with decode rising from 71.33 to 86.77 tok/s. Exact took 12.321 → 10.626 s, mostly because its first token arrived earlier. Its decode rate changed from 34.60 to 35.73 tok/s. On the final short check, exact TTFT **increased by 19.1 ms** on average. Expect more benefit on long reads than on very short exchanges.
 
 ## 2. Choosing between fast and exact
 
@@ -51,7 +66,7 @@ A positive bias makes transfers less frequent by changing expert selection. Exac
 
 ### Fixed-input accuracy
 
-The **published Opt v5** preserved perplexity on the [mixed public corpus](benchmarks/scripts/ppl_corpus/eval_mixed.i32). Each mode was compared with its own saved Opt v4 reference. All 3,476 full-vocabulary rows of FP32 logits matched byte for byte. The 3,475 positions with a next token give the results below.
+On the [mixed public corpus](benchmarks/scripts/ppl_corpus/eval_mixed.i32), fast PPL was **0.75% higher than exact** in both versions across 3,475 scored positions. Within each mode, all 3,476 full-vocabulary rows of FP32 logits matched byte for byte between Opt v4 and the Opt v5 release.
 
 | Mode | PPL (v4 → v5) | Mean KL(v4 ‖ v5) | Top-1 agreement |
 |---|---:|---:|---:|
@@ -62,7 +77,7 @@ Lower PPL means the model assigned more probability to the actual continuation o
 
 ### What changes with a long conversation?
 
-The long-history comparison used the same pre-publication Opt v5 build as the timing tests. After reusing 112,675 cached tokens, it appended a separate 6,143-token input. The sample covered 64 positions each in English, Japanese, Rust, Python and C++.
+We used the same pre-release Opt v5 build as in the long conversation tests. We reused 112,675 cached tokens and appended a separate 6,143-token input. The sample covered 64 positions each in English, Japanese, Rust, Python and C++.
 
 | Mode | PPL (v4 → v5) | Mean KL(v4 ‖ v5) | Top-1 agreement | Correct next tokens (v4 → v5) |
 |---|---:|---:|---:|---:|
@@ -73,7 +88,9 @@ Fast PPL rose in all five domains. Exact improved overall but also rose in Engli
 
 ### Code generation and maintenance
 
-We compared 13 tasks once per mode and version, using stored Opt v4 answers and the same Opt v5 build used for the timing comparison. The maintenance tasks required finding, reading, editing and submitting code. The unit tests below score the six coding tasks separately.
+In the [standard coding benchmark](benchmarks/scripts/eval_quality_ab.py), fast passed **6/6 tasks and 39/39 unit tests** in both Opt v4 and the Opt v5 release. These tasks differ from the three prompts used to time reasoning.
+
+The table shows **a separate run** with saved Opt v4 answers and answers from the pre-release Opt v5 build. We scored 13 tasks once per mode and version. Maintenance required finding, reading, editing and submitting code. The six coding tasks have their own unit tests.
 
 | Outcome | fast (v4 → v5) | exact (v4 → v5) |
 |---|---:|---:|
@@ -86,7 +103,7 @@ We compared 13 tasks once per mode and version, using stored Opt v4 answers and 
 - **Fast** gained a pass on the Thompson NFA regular expression engine. On the 96K maintenance task, a visible test caught a calculation error and a second edit was needed.
 - **Exact** unpacked two eviction values into three variables in an LRU cache with expiry and byte limits. It passed 4/7 tests. Its bounded queue fix passed all six tests despite repeated reasoning.
 
-For coding work, use a test suite to decide whether to accept an edit. The sample is too small to estimate how often either mode makes errors or repeats itself.
+Some Japanese responses hit the output limit. Use tests to decide whether to accept a code change. The sample is too small to estimate how often either mode makes errors or repeats itself.
 
 ## 3. Hardware and memory
 
@@ -101,7 +118,7 @@ The supplied [launcher](configs/engine.sh.example) targets a single-GPU Linux ho
 | Toolchain | Ubuntu 26.04.1, CUDA 13.5, GCC 15.2, CMake 4.4.3 and Ninja |
 | Model | ISTA-DASLab GSQ-RCO IQ2_XXS (2.00 bpw), standalone IQ4_NL Engram, FP32 Uncensored LoRA at scale 1.0, q2_K DSpark, BF16 vision on standby |
 
-**Check memory headroom before launching.** In the published build, sampled free VRAM fell to 824 MiB. The engine’s systemd scope peaked at 87.975 GiB with `MemoryMax=89G` and `MemorySwapMax=0`. The limit applies to all memory charged to that scope. Other applications still need host and GPU memory. Sampling can miss shorter dips.
+**Check memory headroom before launching.** Free VRAM dipped to 824 MiB in the 96K release tests and 708 MiB during the series that included the standard benchmarks. The engine’s systemd scope peaked at 87.975 GiB in the release tests. `MemoryMax=89G` and `MemorySwapMax=0` apply to the entire scope. Leave room for other applications. Sampling can miss shorter dips.
 
 The profile starts with a 1.0 GiB VRAM margin and reserves 0.85 GiB for cache regrowth. Those settings guide placement and cannot guarantee that much free memory throughout a conversation. The measurements cover text requests on this hardware. They do not establish image quality or performance on other GPUs.
 
@@ -163,7 +180,7 @@ Keeping the prefix intact lets the engine process only the added input. Rebuildi
 
 | Workload | Unoptimized Xolotl | With the earlier patches | What the time covers |
 |---|---:|---:|---|
-| Fresh 96K prompt | 73.636 s | 30.378 s (Opt v2–v4) | Prefill with an empty cache |
+| Fresh 96,092-token prompt | 73.636 s | 30.378 s (3,163.3 tok/s, Opt v2 with AtomicChat) | Prefill with an empty cache |
 | Reuse 96.1K and add about 1.1K | 8.535 s | 3.859 s (Opt v2/v3) | Prefill of the added tokens |
 | Same reuse and append, then generate 256 tokens | 11.472 s | 6.489 s (Opt v2/v3) | Append and generation together |
 
@@ -171,7 +188,7 @@ If a follow-up takes as long as a fresh read, check how much of the original pre
 
 ### How much does routing affect useful throughput?
 
-The [Opt v4 speed tests](benchmarks/results/perf_3modes_identical.json) and [routing measurements](benchmarks/results/routing_modes_ppl_kl.json) used the same ISTA model with LoRA at scale 1.0. The earlier server also tested the unsuffixed `default` mode, with a 1.0 VRAM bonus and a 0.6 file penalty. The Opt v5 comparison above covers fast and exact only.
+The [Opt v4 speed tests](benchmarks/results/perf_3modes_identical.json) and [routing measurements](benchmarks/results/routing_modes_ppl_kl.json) used ISTA with LoRA at 1.0. The unsuffixed default gives a 1.0 VRAM bonus and a 0.6 file penalty.
 
 | Opt v4 mode | Decode at 32K + 1K | Short greedy mean | Sampled reasoning mean | Code Top-1 agreement with exact | Mean KL from exact |
 |---|---:|---:|---:|---:|---:|
@@ -179,7 +196,7 @@ The [Opt v4 speed tests](benchmarks/results/perf_3modes_identical.json) and [rou
 | fast | 90.10 tok/s | 91.42 tok/s | 93.44 tok/s | 97.83% | 0.04138 |
 | default | 120.20 tok/s | 95.35 tok/s | 103.82 tok/s | 97.05% | 0.08187 |
 
-The reuse test generated 256 tokens after the append. Short greedy means cover six 256-token trials. Sampled means cover three 512-token trials at temperature 1.0 and top-p 0.95. The code agreement column covers code positions only. Mean KL covers the whole scored corpus. Both compare **different modes within Opt v4**.
+The last two columns compare modes **within Opt v4**. Top-1 agreement covers code positions and mean KL covers the full corpus.
 
 The [108 task evaluations](benchmarks/results/task_evaluations_108_summary.json) show why tokens per second alone can mislead. The same three modes answered 10 specialist questions, 20 standard tasks and six advanced tasks with temperature 0, seed 42 and high reasoning effort. The corresponding output budgets were 4,096, 6,144 and 8,192 tokens.
 
