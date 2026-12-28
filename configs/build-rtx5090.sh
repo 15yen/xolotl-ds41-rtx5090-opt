@@ -4,6 +4,7 @@ set -euo pipefail
 # Build Xolotl ds41_generate for NVIDIA RTX 5090 (Blackwell sm_120a) + Zen 5 AVX-512 host.
 # Run from the root of your patched Indras-Mirror/Xolotl checkout, or pass it as $1.
 
+source "$(dirname "${BASH_SOURCE[0]}")/cuda-sources.bash"
 XOLOTL_DIR="${1:-$PWD}"
 cd "$XOLOTL_DIR"
 
@@ -18,17 +19,20 @@ if [[ "$CUR_PIN" != "$LLAMA_PIN" ]]; then
 fi
 
 # Opt v5 edits upstream patch context, so the upstream reverse-apply
-# test fails even for a complete checkout. Verify the actual source tree
-# (including new untracked files) before allowing that CMake override.
+# test fails even for a complete checkout. Check CUDA globs in both trees
+# and verify the llama.cpp tree before allowing that CMake override.
 llama_tree() (
-  cd third_party/llama.cpp
-  [[ "$(git rev-parse --show-toplevel)" == "$(pwd -P)" ]] || exit 1
+  set -e  # Also fail on intermediate errors inside command substitution.
   tmp=$(mktemp -d)
   trap 'rm -f "$tmp/index" "$tmp/index.lock" && rmdir "$tmp"' EXIT
   export GIT_INDEX_FILE="$tmp/index"
   git read-tree HEAD
+  check_cuda_sources xolotl
+  cd third_party/llama.cpp
+  [[ "$(git rev-parse --show-toplevel)" == "$(pwd -P)" ]] || exit 1
+  git read-tree HEAD
   git add -u -- .
-  git add -f -- ggml/src/ggml-common-tq.h ggml/src/ggml-cuda/{mmid-back.cu,mmid-back.cuh,tq-lut-i8.cuh,template-instances/mmq-instance-tqp{5,6,7}.cu}
+  check_cuda_sources llama
   git write-tree
 )
 tree=$(llama_tree)

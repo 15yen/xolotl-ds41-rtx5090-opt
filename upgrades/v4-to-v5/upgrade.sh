@@ -2,6 +2,7 @@
 # Opt v5 incremental update. Neither real index nor HEAD is changed.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
+source "$here/../../configs/cuda-sources.bash"
 check=0
 forward=()
 undo=(-R)
@@ -53,9 +54,12 @@ verify() (
   git read-tree HEAD
   git add -u -- .
   if [[ $1 == 1 ]]; then
-    git add -f -- ggml/src/ggml-common-tq.h ggml/src/ggml-cuda/{mmid-back.cu,mmid-back.cuh,tq-lut-i8.cuh,template-instances/mmq-instance-tqp{5,6,7}.cu}
-  elif [[ $2 == "$x5" ]]; then
-    git add -f -- include/strata/{kernels/detail/decode_rows_sum_multi.hpp,prefill/mmq_short_rows.hpp}
+    check_cuda_sources llama
+  else
+    check_cuda_sources xolotl
+    if [[ $2 == "$x5" ]]; then
+      git add -f -- include/strata/{kernels/detail/decode_rows_sum_multi.hpp,prefill/mmq_short_rows.hpp}
+    fi
   fi
   actual=$(git write-tree)
   if [[ $actual != "$2" ]]; then

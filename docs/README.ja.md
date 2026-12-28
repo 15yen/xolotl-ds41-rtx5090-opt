@@ -26,7 +26,9 @@ git -C Xolotl/third_party/llama.cpp checkout 6050b467c07a95c7b87debd4ddac2f8ba8d
 
 SHA-256、件数、適用順、両基点を確認し、一時 worktree で検査します。失敗時には自動復旧を試みます。基点表示は `--print-tested-base`、適用前に検証済み基点へ移るには `--checkout-tested-base` を使えます。
 
-v5 の CUDA 変更が上流パッチの逆適用検査と競合するため、配布スクリプトは新規ファイルを含む llama.cpp ツリー全体を照合し、v5 と一致した場合だけ `STRATA_GGML_ALLOW_UNPATCHED` を有効にします。この場合の CMake 警告は想定内です。再ビルドにも同梱スクリプトを使います。
+ビルド時は llama.cpp の追跡済みファイルと累積パッチの追加7件を照合します。更新時は v5 の新規ヘッダー2件を含む Xolotl 側も照合します。両スクリプトは[共通の CUDA 検査](../configs/cuda-sources.bash)で、CMake が拾う余分なファイルのパスを表示して停止します。対象は `ggml/src/ggml-cuda/` 直下の `*.cu` と `*.cuh`、その下の `template-instances/` の `fattn-tile*.cu`、`fattn-mma*.cu`、`mmq*.cu`、`mmf*.cu`、および Xolotl の `third_party/exllamav3/coop/quant/comp_units/exl3_moe_coop_inst_*.cu` です。Git の無視対象も検出します。自動削除は行わないため、表示されたファイルを対象外に移動してから再実行してください。無関係な未追跡のメモ、ログ、モデル、ビルド成果物は残せます。
+
+v5 の CUDA 変更が上流パッチの逆適用検査と競合するため、配布スクリプトは llama.cpp の照合結果が v5 と一致した場合だけ `STRATA_GGML_ALLOW_UNPATCHED` を有効にします。この場合の CMake 警告は想定内です。再ビルドにも同梱スクリプトを使います。
 
 ## Opt v4 からの更新と切戻し
 
@@ -168,9 +170,6 @@ python3 benchmarks/scripts/tokenize_ppl_corpus.py \
   --model /path/to/model/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf \
   --primary-out /primary/nvme/xolotl-opt-ista-1214.experts.primary \
   --mirror-out /mirror/nvme/xolotl-opt-ista-1214.experts.mirror
-
-# 厳格条件 PPL/KL 計測コマンドの出力
-python3 benchmarks/scripts/run_ppl_kl.py cmd
 ```
 
 ```bash
@@ -184,6 +183,55 @@ cp configs/config-ista-1214-vision-lora.example.json Xolotl/local/opt.json
 ```bash
 python3 Xolotl/tools/v41/serve/serve_ds41.py --engine strata --config "$PWD/Xolotl/local/opt.json" --host 127.0.0.1 --port 8150
 ```
+
+### 汎用の PPL/KL コマンドを表示する
+
+配布ルートから Python 3 と NumPy で実行します。モデルは読み込まず、バイアス両方が0の汎用例を表示します。公開測定で使った LoRA やメモリ設定などは省略されています。
+
+```bash
+python3 benchmarks/scripts/run_ppl_kl.py print-cmds \
+  --bin ./Xolotl/build-xolotl/ds41_generate \
+  --model /path/to/model.gguf
+```
+
+### Opt v5 の公開固定列を再現する
+
+前述のランチャーと同梱 rank を使用します。サーバーを停止し、調整用の環境変数を引き継がない Bash から、下記3か所の絶対パスを実環境に合わせて実行してください。出力2本で約3.6 GB 必要です。ランチャー既定の dense q6_K、再拡張余裕0.85 GiB を使い、`STRATA_SERVE_DSPARK` を空にして DSpark を無効化します。モード間で変える推論条件は fast 0.5/0.3、exact 0/0 のバイアス2値です。出力とキャッシュ用スロットは分けます。
+
+```bash
+(
+  set -eu
+  export MODEL_DIR=/path/to/model
+  export STRATA_BLOB_PRIMARY=/primary/nvme/xolotl-opt-ista-1214.experts.primary
+  export STRATA_BLOB_MIRROR=/mirror/nvme/xolotl-opt-ista-1214.experts.mirror
+  export CUDA_VISIBLE_DEVICES=0 STRATA_SERVE_DSPARK=''
+  export STRATA_BUILD_DIR="$PWD/Xolotl/build-xolotl"
+  out=$(mktemp -d "$PWD/opt-v5-ppl.XXXXXX")
+  for mode in fast exact; do
+    case "$mode" in
+      fast)  bias=0.5; penalty=0.3 ;;
+      exact) bias=0;   penalty=0 ;;
+    esac
+    STRATA_DS4_SLOT_DIR="$out/$mode-slots" ./Xolotl/local/engine.sh \
+      -m "$MODEL_DIR/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf" \
+      --backend cuda --experts gpu \
+      --engram "$MODEL_DIR/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf" \
+      --lora "$MODEL_DIR/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf" --lora-scale 1.0 \
+      --ctx 8192 --stop 1 --arena-adapt --arena-skip-resident --kv-fp4 \
+      --arena-gib 72.5 --prompt-batch 32768 --vram-margin 1.0 --conversation-cache-mib 1024 \
+      --route-bias "$bias" --route-bias-file "$penalty" --tier-batch-pcie 1.0 \
+      --vision --o-fp8 --rank "$PWD/Xolotl/local/rank-ista-1214-opt.bin" \
+      --ids-file "$PWD/benchmarks/scripts/ppl_corpus/eval_mixed.i32" \
+      -n 1 --temp 0 --seed 42 --bias-prompt 2567 --no-enc-skip --ppl \
+      --dump-logits "$out/$mode.f32"
+    sha256sum "$out/$mode.f32"
+  done
+)
+```
+
+SHA-256 は[同じモードの公開値](../benchmarks/results/opt-v5.md)と照合します。公開時は各モードをそれぞれ **Opt v4 の同モードの保存分**と比較しました。fast と exact の相互比較ではありません。ダンプは全3,476行×129,280語の FP32 で、公開した PPL・KL・Top-1 は次トークンがある先頭3,475行で採点しました。汎用の `compare --tokens` は PPL にこの3,475行を使い、KL と Top-1 一致率には最終行も含めます。
+
+### パッチの保守
 
 保守用の再出力は9コミットのブランチから行います。以下の結果を確認した上で `--dry-run` を外します。llama.cpp 側も変更した場合は `--update-llama-sha`、マニフェスト、ツリー検査と更新差分も確認します。
 

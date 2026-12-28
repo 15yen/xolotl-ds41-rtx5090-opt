@@ -14,7 +14,7 @@ git -C "$X/third_party/llama.cpp" status --short
   ./configs/build-rtx5090.sh "$X"
 ```
 
-Review local changes in both trees. Save independent copies of personal edits before proceeding. The expected uncommitted v4 llama.cpp changes, including its seven new files, must remain in place. The script checks both patch digests, both source trees and both applications before making changes. It reads tracked files and the known new files through a temporary index. Unrelated untracked files stay in place. A differing source tree stops the update. Keep other writers out of both trees during application.
+Review local changes in both trees. Save independent copies of personal edits before proceeding. The expected uncommitted v4 llama.cpp changes, including its seven new files, must remain in place. The script checks both patch digests, both source trees and both applications before making changes. It reads tracked files and the known new files through a temporary index. Both scripts load `configs/cuda-sources.bash` from the kit. They also reject unexpected CUDA files matched by the ggml or EXL3 CMake globs, even if ignored by Git. Move reported files outside those paths before retrying. Unrelated untracked files stay in place. A differing source tree stops the update. Keep other writers out of both trees during application.
 
 Changes stay in the working trees. HEAD and the real indices stay in place. Include the two new headers if recording the changes in your own branch. Do not use the fresh-install series on top of v4. After a build failure, fix the build and rerun only the build command or roll back both sources.
 
@@ -48,7 +48,7 @@ git -C "$X/third_party/llama.cpp" apply -R --check "$U/llama.cpp.patch" &&
 
 公開 v4 の本体7件と v4 版 llama.cpp 累積差分を適用済みの環境専用です。先頭の手順で `X` を実際の Xolotl に設定し、展開先の `configs` と `upgrades` が並ぶ階層から実行します。ビルド前に対象エンジンを停止してください。モデル、Blob、設定、ルーティング用データはそのまま使えます。更新 ZIP に含まれるビルドスクリプトを使ってください。
 
-両方の作業状態を確認し、独自の編集は別に保管します。llama.cpp は v4 適用分が未コミットのままで構いません。新規7ファイルも残します。スクリプトは SHA-256 と両ソースのツリー、両方の適用可否を先に検査します。実際のインデックスや HEAD を動かさず、作業ファイルだけを更新します。無関係な未追跡ファイルは残ります。同時編集は避けてください。変更を自分でコミットする場合は本体の新規ヘッダー2件も含めます。
+両方の作業状態を確認し、独自の編集は別に保管します。llama.cpp は v4 適用分が未コミットのままで構いません。新規7ファイルも残します。スクリプトは SHA-256 と両ソースのツリー、両方の適用可否を先に検査します。実際のインデックスや HEAD を動かさず、作業ファイルだけを更新します。ビルドと更新の両方で同梱の `configs/cuda-sources.bash` を読み込み、ggml と EXL3 の CMake が拾う余分な CUDA ファイルは Git の無視対象でも検出します。表示されたパスのファイルは対象外へ移動して再実行してください。無関係な未追跡ファイルは残ります。同時編集は避けてください。変更を自分でコミットする場合は本体の新規ヘッダー2件も含めます。
 
 切戻しは「Return to v4」の3コマンドで両側の増分だけを撤回し、再ビルドします。新規導入した v5 でも使えますが、その場合は HEAD に9コミットが残ります。履歴も分離するには、上記リンクの v4 配布コミットを別に取得し、下表の上流基点へ旧7件と旧累積差分を適用します。
 

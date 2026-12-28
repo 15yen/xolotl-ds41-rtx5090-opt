@@ -24,7 +24,9 @@ git -C Xolotl/third_party/llama.cpp checkout 6050b467c07a95c7b87debd4ddac2f8ba8d
   ./configs/build-rtx5090.sh Xolotl
 ```
 
-The builder verifies the complete llama.cpp source tree, including new files. Expect an upstream CMake warning about `STRATA_GGML_ALLOW_UNPATCHED` on v5. Some CUDA files changed again after the upstream ggml patch, so its reverse check fails. The script enables the override only for the verified v5 tree. Use the supplied builder for rebuilds. See section 8 for model, blob and launcher setup.
+The builder checks tracked llama.cpp files and the seven additions from the cumulative patch. The updater also checks Xolotl, including the two new v5 headers. Both scripts use [the same CUDA checks](configs/cuda-sources.bash) to report unexpected files before proceeding. These cover `ggml/src/ggml-cuda/` (`*.cu` and `*.cuh`), its `template-instances/` subdirectory (`fattn-tile*.cu`, `fattn-mma*.cu`, `mmq*.cu` and `mmf*.cu`), and Xolotl’s `third_party/exllamav3/coop/quant/comp_units/exl3_moe_coop_inst_*.cu`. Git ignore rules do not hide matches. Move reported files outside these patterns and retry. Unrelated untracked files such as notes, logs, weights and build outputs can stay in place.
+
+Expect an upstream CMake warning about `STRATA_GGML_ALLOW_UNPATCHED` on v5. Some CUDA files changed again after the upstream ggml patch, so its reverse check fails. The script enables the override only for the verified v5 tree. Use the supplied builder for rebuilds. See section 8 for model, blob and launcher setup.
 
 ## Upgrade an existing Opt v4 installation
 
@@ -307,14 +309,58 @@ python3 benchmarks/scripts/tokenize_ppl_corpus.py \
 mkdir -p Xolotl/local/logs
 install -m 755 configs/engine.sh.example Xolotl/local/engine.sh
 cp configs/config-ista-1214-vision-lora.example.json Xolotl/local/opt.json
-
-# 6. Print PPL/KL evaluation commands for the strict decode-tier protocol
-python3 benchmarks/scripts/run_ppl_kl.py cmd
 ```
 
 Supply the model, Engram, DSpark, LoRA and standby vision files referenced by the profile, the tokenizer, and upstream Python dependencies separately. After editing the profile, start the server with `python3 Xolotl/tools/v41/serve/serve_ds41.py --engine strata --config "$PWD/Xolotl/local/opt.json" --host 127.0.0.1 --port 8150`. Request the configured alias ending in `-fast` or `-exact`. The launcher uses a user systemd scope for the engine.
 
 See [artifacts/README.md](artifacts/README.md) for artifact formats, SHA-256 checksums, and manual regeneration steps for `rank.bin`, `dspark-counts.txt`, and `eval_mixed.i32`.
+
+### Generic PPL/KL command preview
+
+Run from the distribution root with Python 3 and NumPy. This prints a generic zero-bias example without loading a model. It omits the release profile, including the adapter and memory settings.
+
+```bash
+python3 benchmarks/scripts/run_ppl_kl.py print-cmds \
+  --bin ./Xolotl/build-xolotl/ds41_generate \
+  --model /path/to/model.gguf
+```
+
+### Reproduce the Opt v5 fixed-corpus runs
+
+Use the launcher and bundled rank prepared above. Stop the server before running the CLI. Start in a clean Bash environment without tuning overrides, set the three absolute paths below, and allow about 3.6 GB for the two dumps. The launcher uses dense q6_K and 0.85 GiB regrowth headroom. An empty `STRATA_SERVE_DSPARK` disables DSpark. Only the bias pair changes between modes (fast 0.5/0.3, exact 0/0). Outputs and cache slots are separate.
+
+```bash
+(
+  set -eu
+  export MODEL_DIR=/path/to/model
+  export STRATA_BLOB_PRIMARY=/primary/nvme/xolotl-opt-ista-1214.experts.primary
+  export STRATA_BLOB_MIRROR=/mirror/nvme/xolotl-opt-ista-1214.experts.mirror
+  export CUDA_VISIBLE_DEVICES=0 STRATA_SERVE_DSPARK=''
+  export STRATA_BUILD_DIR="$PWD/Xolotl/build-xolotl"
+  out=$(mktemp -d "$PWD/opt-v5-ppl.XXXXXX")
+  for mode in fast exact; do
+    case "$mode" in
+      fast)  bias=0.5; penalty=0.3 ;;
+      exact) bias=0;   penalty=0 ;;
+    esac
+    STRATA_DS4_SLOT_DIR="$out/$mode-slots" ./Xolotl/local/engine.sh \
+      -m "$MODEL_DIR/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf" \
+      --backend cuda --experts gpu \
+      --engram "$MODEL_DIR/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf" \
+      --lora "$MODEL_DIR/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf" --lora-scale 1.0 \
+      --ctx 8192 --stop 1 --arena-adapt --arena-skip-resident --kv-fp4 \
+      --arena-gib 72.5 --prompt-batch 32768 --vram-margin 1.0 --conversation-cache-mib 1024 \
+      --route-bias "$bias" --route-bias-file "$penalty" --tier-batch-pcie 1.0 \
+      --vision --o-fp8 --rank "$PWD/Xolotl/local/rank-ista-1214-opt.bin" \
+      --ids-file "$PWD/benchmarks/scripts/ppl_corpus/eval_mixed.i32" \
+      -n 1 --temp 0 --seed 42 --bias-prompt 2567 --no-enc-skip --ppl \
+      --dump-logits "$out/$mode.f32"
+    sha256sum "$out/$mode.f32"
+  done
+)
+```
+
+Compare each SHA-256 with the [published digest for the same mode](benchmarks/results/opt-v5.md). The reference was a saved **Opt v4** dump for that mode. A fast versus exact comparison answers a different question. Each dump has 3,476 rows of 129,280 FP32 logits. The release scores PPL, KL and Top-1 on the first 3,475 rows with next-token targets. The generic `compare --tokens` command uses those positions for PPL but includes the last row for KL and Top-1 agreement.
 
 ---
 
