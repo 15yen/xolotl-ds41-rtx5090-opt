@@ -17,12 +17,34 @@ if [[ "$CUR_PIN" != "$LLAMA_PIN" ]]; then
   echo "Warning: third_party/llama.cpp HEAD is $CUR_PIN (tested pin: $LLAMA_PIN)" >&2
 fi
 
+# Opt v5 edits upstream patch context, so the upstream reverse-apply
+# test fails even for a complete checkout. Verify the actual source tree
+# (including new untracked files) before allowing that CMake override.
+llama_tree() (
+  cd third_party/llama.cpp
+  [[ "$(git rev-parse --show-toplevel)" == "$(pwd -P)" ]] || exit 1
+  tmp=$(mktemp -d)
+  trap 'rm -f "$tmp/index" "$tmp/index.lock" && rmdir "$tmp"' EXIT
+  export GIT_INDEX_FILE="$tmp/index"
+  git read-tree HEAD
+  git add -u -- .
+  git add -f -- ggml/src/ggml-common-tq.h ggml/src/ggml-cuda/{mmid-back.cu,mmid-back.cuh,tq-lut-i8.cuh,template-instances/mmq-instance-tqp{5,6,7}.cu}
+  git write-tree
+)
+tree=$(llama_tree)
+case "$tree" in
+  17ab8b578983355c3ad2364648a77fafc7dd2004) override=ON ;;
+  d4f6424453e75c49e092fabe50e7c0c2bf9a9b39) override=OFF ;; # v4 rollback
+  *) echo "Error: unexpected llama.cpp source tree $tree. Check both patches." >&2; exit 1 ;;
+esac
+echo "Verified llama.cpp tree $tree (STRATA_GGML_ALLOW_UNPATCHED=$override)"
+
 cmake -S . -B build-xolotl -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GGML_CUDA=ON \
   -DSTRATA_MMQ_KQUANTS=ON -DSTRATA_MMQ_IQ1M=ON -DSTRATA_MMQ_TAB=ON \
   -DCMAKE_CUDA_ARCHITECTURES="${CMAKE_CUDA_ARCHITECTURES:-120a}" \
   -DCMAKE_CUDA_COMPILER="${CMAKE_CUDA_COMPILER:-/usr/local/cuda/bin/nvcc}" \
-  -DSTRATA_GGML_DIR="$PWD/third_party/llama.cpp" \
+  -DSTRATA_GGML_ALLOW_UNPATCHED:BOOL="$override" -DSTRATA_GGML_DIR="$PWD/third_party/llama.cpp" \
   -DSTRATA_DSV41_FQ_OP=ON -DSTRATA_DSV41_HC_MIX=ON \
   -DSTRATA_DSV41_ROUTE_OP=ON -DSTRATA_DSV41_COPIES_OP=ON \
   -DXOLOTL_BUILD_MISTRAL=OFF \

@@ -1,7 +1,7 @@
 From 3311146e622d588a5ffa4e64aa6fccf414797283 Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Thu, 24 Dec 2026 07:32:39 +0900
-Subject: [PATCH 6/7] opt(exact): zero-copy D3 O_DIRECT, device-direct pass_v
+Subject: [PATCH 6/9] opt(exact): zero-copy D3 O_DIRECT, device-direct pass_v
  o_fn, 3-tier arena_victim, and subadditive DraftPolicy
 
 ---

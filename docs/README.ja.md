@@ -1,14 +1,50 @@
-# RTX 5090 単体GPU向け Xolotl DS4.1 最適化パッチ＆ベンチマーク（日本語版）
+# Xolotl · Opt v5 日本語版
 
-> English README: [../README.md](../README.md)
+[English](../README.md) ・ [新規導入](#新規導入) ・ [更新と切戻し](../upgrades/v4-to-v5/README.md#日本語) ・ [配布版の実測](../benchmarks/results/opt-v5.md)
 
-このリポジトリは、上流 [`Indras-Mirror/Xolotl`](https://github.com/Indras-Mirror/Xolotl)（`main` ブランチへ `git am --3way` 適用可。検証済みリファレンスベースは `patches/apply-patches.sh` の `XOLOTL_BASE` に一元管理され、`./patches/apply-patches.sh --print-tested-base` で確認可能。`third_party/llama.cpp` は `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`）上で **`DeepSeek-V4.1-Flash-1214` (763B MoE)** を **RTX 5090 (32 GB GDDR7) + Ryzen 7 9700X (8C/16T Zen 5 AVX-512) + 96 GB DDR5 物理メモリ（Linux MemTotal 93.1 GiB / systemd cgroup 上限 `MemoryMax=89G` [89 GiB]・`MemorySwapMax=0` / Pinned MoE Arena 72.5 GiB Vision・73.5 GiB Text）+ デュアル NVMe** で高速・高精度に動作させるための最適化パッチ群・同梱成果物・設定テンプレート・実測ベンチマーク＆品質分析データ集です。
+対象は **RTX 5090 単体で動かす DeepSeek-V4.1-Flash-1214 の fast・exact テキスト推論**です。Expert 転送と演算の重ね合わせ、長文脈向け CUDA カーネル、fast の実測費用に基づく検証幅の選択を更新しました。複数行の先読み後に Attention または Tier が失敗した場合、発行済みの転送完了を待って件数と所有フラグを消します。この修正による成功時や通常停止時の追加待機はありません。
 
----
+[配布版の確認](../benchmarks/results/opt-v5.md)はクリーンビルド、公開固定列と96K系列を各モード1回です。公開列は v4 と全3,476行が一致し、96K初回後3要求の合計は fast 19.410秒、exact 30.907秒でした。空き VRAM の最小観測値は824 MiB です。
+
+[開発基点 Alpha 1.35 と Opt v4 の比較](../benchmarks/results/opt-v5-history.md)では、順序を反転した2組で96K初回後3要求の API 合計が **fast 16.02%、exact 9.34% 短縮**しました。履歴付きの fast PPL は約0.69%上昇し、版間 Top-1 は両モードとも312/320一致。保守は最終的に全件完遂しましたが、fast の96Kで再編集を要し、exact では B3 の失敗と B2 の思考反復がありました。生成コードは利用前に確認してください。
+
+測定機は Ryzen 7 9700X、RTX 5090 32 GB、DDR5 96 GB、NVMe 2台です。`default`、他の GPU やモデル、画像処理の品質は今回の検証対象外です。既存の数値精度の解説や108評価を含む旧実測表は Opt v4 までの資料です。
+
+## 新規導入
+
+Linux、コミット用の名前とメールを設定した Git、Bash、Python 3、CMake、Ninja、`sm_120a` 対応 CUDA を用意し、完全版 ZIP の展開先で実行します。下記の固定コミットから始めます。llama.cpp の全差分には上流の変更も含まれるため、上流の取得・適用スクリプトは実行しません。
+
+```bash
+git clone https://github.com/Indras-Mirror/Xolotl.git Xolotl
+git -C Xolotl switch -c opt/rtx5090 ae7d6c8555740510bd9658f436b96a2f02291b80
+git clone https://github.com/ggml-org/llama.cpp.git Xolotl/third_party/llama.cpp
+git -C Xolotl/third_party/llama.cpp checkout 6050b467c07a95c7b87debd4ddac2f8ba8d9b807
+./patches/apply-patches.sh --strict-base --check --with-llama-cpp Xolotl &&
+  ./patches/apply-patches.sh --strict-base --with-llama-cpp Xolotl &&
+  ./configs/build-rtx5090.sh Xolotl
+```
+
+SHA-256、件数、適用順、両基点を確認し、一時 worktree で検査します。失敗時には自動復旧を試みます。基点表示は `--print-tested-base`、適用前に検証済み基点へ移るには `--checkout-tested-base` を使えます。
+
+v5 の CUDA 変更が上流パッチの逆適用検査と競合するため、配布スクリプトは新規ファイルを含む llama.cpp ツリー全体を照合し、v5 と一致した場合だけ `STRATA_GGML_ALLOW_UNPATCHED` を有効にします。この場合の CMake 警告は想定内です。再ビルドにも同梱スクリプトを使います。
+
+## Opt v4 からの更新と切戻し
+
+[公開 v4](https://github.com/15yen/xolotl-ds41-rtx5090-opt/tree/51439a953c141ff2cd007240d47167571cf9b4f1) の復元先は `51439a953c141ff2cd007240d47167571cf9b4f1` です。llama.cpp の未コミットの v4 適用分も残し、更新用 ZIP だけを展開して実行します。
+
+```bash
+X=/path/to/Xolotl
+./upgrades/v4-to-v5/upgrade.sh --check "$X" &&
+  ./upgrades/v4-to-v5/upgrade.sh "$X" &&
+  ./configs/build-rtx5090.sh "$X"
+```
+
+切戻しは両方の `upgrade.sh` に `--reverse` を追加して再ビルドします。[片側で失敗した場合の復旧手順](../upgrades/v4-to-v5/README.md#日本語)も参照してください。
 
 ## ディレクトリ構成
 
-- `patches/`: 機能別の7コミットパッチ（`0001..0007-*.patch`）、ベンダー `llama.cpp` パッチ、堅牢化済み `apply-patches.sh`（SHA-256 検証・ベースコミット厳格一致・一時 worktree 事前ドライラン・失敗時自動ロールバック）、ワークツリーからのサニタイズ付き再出力・SHA-256 更新スクリプト `sync-from-worktree.sh`
+- [upgrades/v4-to-v5/](../upgrades/v4-to-v5/README.md) に本体と llama.cpp の増分、検査・適用・撤回用スクリプトを収録。
+- `patches/`: 機能別の9コミットパッチ（`0001..0009-*.patch`）、ベンダー `llama.cpp` パッチ、堅牢化済み `apply-patches.sh`（SHA-256 検証・ベースコミット厳格一致・一時 worktree 事前ドライラン・失敗時自動ロールバック）、ワークツリーからのサニタイズ付き再出力・SHA-256 更新スクリプト `sync-from-worktree.sh`
 - `artifacts/`: 第三者再現用の小型非重み成果物（`rank-ista-1214-opt.bin`, `dspark-1214-opt-counts.txt`）と形式・SHA-256・再生成手順 [../artifacts/README.md](../artifacts/README.md)
 - `configs/`: `build-rtx5090.sh`、`prepare-artifacts-and-blobs.sh`（Primary/Mirror Blob 構築＆`--check-mirror` 検証、`--regenerate-rank` 対応）、`engine.sh.example`、Vision / Vision+LoRA プロファイル例
 - `benchmarks/scripts/`: 速度・PPL/KL・品質評価スクリプト一式（`sandbox_exec.py` による Fail-Closed OS サンドボックス実行、`verify_logits_bit_exact.py`）、`ppl_corpus/eval_mixed.txt`・同梱 `eval_mixed.i32`・決定論的トークナイズ検証 `tokenize_ppl_corpus.py`
@@ -28,7 +64,7 @@
 
 ---
 
-## 主な最適化内容（7コミット構成）
+## 主な最適化内容（9コミット構成）
 
 1. **`0001-opt-compat-*.patch`**: GSQ-RCO `IQ1_M` / `STRATA_V41_VISION_BIAS` 互換修正＋`-march=native -mtune=native` 有効化。
 2. **`0002-opt-engram-*.patch`**: Zen 5 AVX-512 + F16C による `IQ4_NL` Engram 逆量子化の bit-exact ベクトル化＋`STRATA_ENGRAM_THREADS`。
@@ -39,10 +75,12 @@
 5. **`0005-opt-decode-*.patch`（Opt v3）**: 非同期高速 `DSpark`（`STRATA_DSPARK_FAST=1`、実数演算下で分布保存の Gumbel-max `STRATA_DSPARK_SAMPLE=1`、非対称 keep `80,56,44` の実測カバレッジ **98.22% / 99.34% / 100.00%**）、ルーティング別 `DraftPolicy` 分離、`STRATA_TAP_ASYNC=1`、`STRATA_PASSV_FPRED=1`、`STRATA_HEAD_CACHE=1`。
 6. **`0006-opt-exact-*.patch`（Opt v4）**: `gpu_run_n_ex` / `gpu_run` の真のゼロコピー 4 KiB アライン `O_DIRECT`（`read_part_cap`）、`pass_v` デバイス直結 `STRATA_X_DEV=1`（層あたり往復 PCIe 80 回/pass 削減）、3階層 `arena_victim()` 退避末尾＋`im.pf_e` 保護、`DraftPolicy` 部分加法性ガード＋`stale()` 再プローブ。
 7. **`0007-opt-lora-*.patch`**: 全82射影ペア FP32 `--lora`（`engram_kv` 含む、`STRATA_SHEXP_GLU=1` 融合維持・VRAM増 +3.4 MiB）、5分割スタンドアロン `--engram` GGUF 対応。
+8. **`0008-Opt-v5-*.patch`** で Expert 演算の先行、Attention と予測の並行処理、少数行の演算、fast の費用学習を更新。新規ヘッダー2件を含みます。
+9. **`0009-Opt-v5-*.patch`** でエラー時の先読み破棄を追加。
 
 ---
 
-## 主要実測結果サマリー
+## Opt v4 までの実測結果
 
 ### 1. Prefill / Decode 最適化の到達点（`Opt v4`）
 
@@ -113,48 +151,42 @@
 
 ---
 
-## パッチ適用・成果物準備・サマリー確認コマンド
+## モデルの準備と既存ベンチマーク
+
+新規導入とビルドの後、モデル、Engram、DSpark、LoRA、待機用 Vision ファイル、トークナイザー、上流の Python 依存関係を別途用意します。配布ルートで例示パスを実際のパスに置き換えて実行します。
 
 ```bash
-# 保存済みベンチマーク JSON からの表再表示
 python3 benchmarks/scripts/bench_3modes_perf.py --summary benchmarks/results/perf_3modes_identical.json
-
-# 1. 新規クローン準備（ローカル main を上流追従用にクリーン維持するため opt/rtx5090 を作成し、pinned llama.cpp を配置）
-git clone https://github.com/Indras-Mirror/Xolotl.git
-git -C Xolotl switch -c opt/rtx5090 origin/main
-
-git clone https://github.com/ggml-org/llama.cpp.git \
-  Xolotl/third_party/llama.cpp
-git -C Xolotl/third_party/llama.cpp checkout \
-  6050b467c07a95c7b87debd4ddac2f8ba8d9b807
-
-# 2. パッチ整合検証＆適用・ビルド
-# （現在の HEAD [= opt/rtx5090] に対し一時 worktree 上の git am --3way ドライラン成功を基準に適用。
-#   Xolotl ベース厳密一致強制は --strict-base、llama.cpp は常に 6050b467 固定［緩和は --allow-llama-base-mismatch 明示時のみ］）
-./patches/apply-patches.sh --check --with-llama-cpp Xolotl
-./patches/apply-patches.sh --with-llama-cpp Xolotl
-./configs/build-rtx5090.sh Xolotl
-
-# ベンチマーク厳密再現や上流競合時は、検証済みリファレンスベースへ自動チェックアウトして適用
-./patches/apply-patches.sh --checkout-tested-base --with-llama-cpp Xolotl
-
-# 開発者向け: パッチ自体のコード変更や上流競合解消を行った時のみ再エクスポート
-# （日常の上流追従では再出力やドキュメントのハッシュ更新は不要）
-./patches/sync-from-worktree.sh --base main --branch opt/rtx5090 --dry-run <PATCHED_XOLOTL_DIR>
-./patches/sync-from-worktree.sh --base main --branch opt/rtx5090 <PATCHED_XOLOTL_DIR>
-
 # 同梱 PPL/KL コーパス (eval_mixed.i32) の決定論的再現検証
 python3 benchmarks/scripts/tokenize_ppl_corpus.py \
-  --tokenizer-dir <XOLOTL_DIR>/local/tokenizer --verify
+  --tokenizer-dir Xolotl/local/tokenizer --verify
 
 # 同梱 rank / dspark-counts の配置と Primary (135 GiB) / Mirror (65 GiB) Blob 構築＆バイト検証
 # （ゼロから rank を再生成する場合は --regenerate-rank を追加）
 ./configs/prepare-artifacts-and-blobs.sh \
-  --xolotl-dir <XOLOTL_DIR> \
-  --model <MODEL_DIR>/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf \
-  --primary-out <PRIMARY_NVME_DIR>/xolotl-opt-ista-1214.experts.primary \
-  --mirror-out <MIRROR_NVME_DIR>/xolotl-opt-ista-1214.experts.mirror
+  --xolotl-dir Xolotl \
+  --model /path/to/model/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf \
+  --primary-out /primary/nvme/xolotl-opt-ista-1214.experts.primary \
+  --mirror-out /mirror/nvme/xolotl-opt-ista-1214.experts.mirror
 
 # 厳格条件 PPL/KL 計測コマンドの出力
 python3 benchmarks/scripts/run_ppl_kl.py cmd
+```
+
+```bash
+mkdir -p Xolotl/local/logs
+install -m 755 configs/engine.sh.example Xolotl/local/engine.sh
+cp configs/config-ista-1214-vision-lora.example.json Xolotl/local/opt.json
+```
+
+`engine.sh` の `MODEL_DIR` と JSON の各パス、Blob の出力先を実環境に合わせます。エンジンの制限には systemd のユーザースコープを使います。起動後はモデル名の末尾に `-fast` または `-exact` を指定します。
+
+```bash
+python3 Xolotl/tools/v41/serve/serve_ds41.py --engine strata --config "$PWD/Xolotl/local/opt.json" --host 127.0.0.1 --port 8150
+```
+
+保守用の再出力は9コミットのブランチから行います。以下の結果を確認した上で `--dry-run` を外します。llama.cpp 側も変更した場合は `--update-llama-sha`、マニフェスト、ツリー検査と更新差分も確認します。
+
+```bash
+./patches/sync-from-worktree.sh --base ae7d6c8555740510bd9658f436b96a2f02291b80 --branch opt/rtx5090 --dry-run Xolotl
 ```

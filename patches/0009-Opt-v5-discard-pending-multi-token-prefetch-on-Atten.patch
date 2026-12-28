@@ -1,0 +1,69 @@
+From ccbd41ec580a7c326cd4d1ec80f2424882bdfa14 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Mon, 28 Dec 2026 10:20:32 +0900
+Subject: [PATCH 9/9] Opt v5 discard pending multi-token prefetch on Attention
+ or Tier failure
+
+---
+ tools/v41/engine/ds41_generate.cpp |  2 ++
+ tools/v41/engine/ds41_moe.cpp      | 10 ++++++++++
+ tools/v41/engine/ds41_moe.hpp      |  2 ++
+ 3 files changed, 14 insertions(+)
+
+diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
+index c6a5de464..2bc52594e 100644
+--- a/tools/v41/engine/ds41_generate.cpp
++++ b/tools/v41/engine/ds41_generate.cpp
+@@ -1443,6 +1443,7 @@ int main(int argc, char ** argv) {
+             const float * fn = nullptr;
+             ggml_tensor * fn_t = nullptr;
+             if (!d.attn_router(l, mids.data(), mw.data(), use_xdev ? nullptr : &fn, use_xdev ? &fn_t : nullptr, prefill)) {
++                tr.discard_multi_prefetch();
+                 ferr = d.last_error(); return false;
+             }
+             const float * fn_dev = (use_xdev && fn_t) ? (const float *) fn_t->data : nullptr;
+@@ -1630,6 +1631,7 @@ int main(int argc, char ** argv) {
+                                              fn ? fn + (size_t) off * n_embd : nullptr, rdev + (size_t) off * n_embd,
+                                              fn_dev ? fn_dev + (size_t) off * n_embd : nullptr,
+                                              can_queue && off == 0 && chunk == m ? &follow : nullptr)) {
++                        tr.discard_multi_prefetch();
+                         ferr = "tier.run_multi_to_dev failed"; return false;
+                     }
+                 }
+diff --git a/tools/v41/engine/ds41_moe.cpp b/tools/v41/engine/ds41_moe.cpp
+index 7ca7b9f35..ddcb9f085 100644
+--- a/tools/v41/engine/ds41_moe.cpp
++++ b/tools/v41/engine/ds41_moe.cpp
+@@ -4713,6 +4713,16 @@ void Ds41MoeTier::prefetch_multi(int64_t layer, const int32_t* ids, int n, int m
+ #endif
+ }
+ 
++void Ds41MoeTier::discard_multi_prefetch() noexcept {
++#if defined(DS4_MOE_CUDA)
++    // A nonempty prefetch_multi recorded ev_pf after its last DMA. Finish
++    // reading the arena before a later request can reuse those source slots.
++    if (im_->pf_n > 0) ck(cudaEventSynchronize(im_->gpu->ev_pf), "discard multi prefetch");
++#endif
++    im_->pf_n = 0;
++    for (bool& o : im_->pf_own) o = false;
++}
++
+ void Ds41MoeTier::prefetch(int64_t layer, const int32_t* top16, int n) {
+     im_->pf_n = 0;
+     for (bool& o : im_->pf_own) o = false;
+diff --git a/tools/v41/engine/ds41_moe.hpp b/tools/v41/engine/ds41_moe.hpp
+index 354c9f894..d33d6c3e7 100644
+--- a/tools/v41/engine/ds41_moe.hpp
++++ b/tools/v41/engine/ds41_moe.hpp
+@@ -533,6 +533,8 @@ public:
+     /// VRAM-resident nor outside the arena are DMA'd into the prefetch slots on the prefetch stream; run_multi_to_dev
+     /// computes a routed one from its slot (a hit).  Independent of pf_b.  A hint only: results do not depend on it.
+     void prefetch_multi(int64_t layer, const int32_t* ids, int n, int max_slots);
++    /// On failure before consumption, finish any multi-token DMA and retire its layer-local IDs.
++    void discard_multi_prefetch() noexcept;
+     /// Decode file-tier readahead: for the predicted experts of `layer` that are neither VRAM-resident nor in the RAM
+     /// arena, ask the kernel to read their bytes into the page cache now (posix_fadvise WILLNEED), so the tier's
+     /// buffered read later is a page-cache copy.  The SSD is otherwise idle in decode, so a wrong guess costs ~nothing.
+-- 
+2.53.0
+

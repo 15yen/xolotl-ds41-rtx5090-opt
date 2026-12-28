@@ -1,7 +1,7 @@
 From 6aa1f3df9c598f0df24f794d51136501cda6a26b Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Sat, 19 Dec 2026 19:56:52 +0900
-Subject: [PATCH 1/7] opt(compat): GSQ-RCO IQ1_M/vision-bias support and native
+Subject: [PATCH 1/9] opt(compat): GSQ-RCO IQ1_M/vision-bias support and native
  host ISA flags
 
 - Map IQ1_M activation quantization layout to IQ2_XS in moe_mmq.cu

@@ -1,7 +1,7 @@
 From 8870cb9bb69dca5ea08520f81fc37bfa03e73a6a Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Sat, 19 Dec 2026 19:56:52 +0900
-Subject: [PATCH 4/7] opt(prefill): async multi-span dense batching,
+Subject: [PATCH 4/9] opt(prefill): async multi-span dense batching,
  upload_span memo, and vision Engram ahead
 
 - Pin host_fn/host_ids/host_wts with cudaHostRegisterDefault and span_pin_buf with cudaMallocHost

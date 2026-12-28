@@ -1,7 +1,7 @@
 From e884c5d63f9fbe81501ec209a9fff049d67bddbe Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Sat, 19 Dec 2026 19:56:52 +0900
-Subject: [PATCH 2/7] opt(engram): Zen 5 AVX-512 IQ4_NL dequantization and
+Subject: [PATCH 2/9] opt(engram): Zen 5 AVX-512 IQ4_NL dequantization and
  STRATA_ENGRAM_THREADS
 
 - Bit-exact AVX-512 + F16C (_cvtsh_ss + _mm512_permutexvar_ps) IQ4_NL row dequantization

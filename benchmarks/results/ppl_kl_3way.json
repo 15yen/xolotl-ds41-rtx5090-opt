@@ -1,6 +1,6 @@
 {
-  "corpus": "local/benchmarks/ppl_corpus/eval_mixed.txt",
-  "ids_file": "local/benchmarks/ppl_corpus/eval_mixed.i32",
+  "corpus": "benchmarks/scripts/ppl_corpus/eval_mixed.txt",
+  "ids_file": "benchmarks/scripts/ppl_corpus/eval_mixed.i32",
   "routing": "exact (--route-bias 0 --route-bias-file 0 --no-enc-skip --kv-fp4 --o-fp8)",
   "ppl": {
     "atomicchat": {
@@ -24,8 +24,8 @@
   },
   "comparisons": {
     "ista_pure_ref__vs__ista_lora_1.0": {
-      "ref_file": "/tmp/logits_ista_pure.bin",
-      "cand_file": "/tmp/logits_ista_lora10.bin",
+      "ref_file": "logits_ista_pure.bin",
+      "cand_file": "logits_ista_lora10.bin",
       "rows_compared": 3476,
       "vocab": 129280,
       "kl_mean": 0.006402493700678988,
@@ -42,8 +42,8 @@
       "ppl_tokens": 3475
     },
     "ista_pure_ref__vs__atomicchat": {
-      "ref_file": "/tmp/logits_ista_pure.bin",
-      "cand_file": "/tmp/logits_atomicchat.bin",
+      "ref_file": "logits_ista_pure.bin",
+      "cand_file": "logits_atomicchat.bin",
       "rows_compared": 3476,
       "vocab": 129280,
       "kl_mean": 0.12806442119534586,
@@ -60,8 +60,8 @@
       "ppl_tokens": 3475
     },
     "ista_lora_1.0_ref__vs__atomicchat": {
-      "ref_file": "/tmp/logits_ista_lora10.bin",
-      "cand_file": "/tmp/logits_atomicchat.bin",
+      "ref_file": "logits_ista_lora10.bin",
+      "cand_file": "logits_atomicchat.bin",
       "rows_compared": 3476,
       "vocab": 129280,
       "kl_mean": 0.12594771415013595,

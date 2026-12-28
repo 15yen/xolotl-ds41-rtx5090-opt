@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Apply the 7-commit RTX 5090 optimization series (and optional vendored llama.cpp patch)
+# Apply the Opt v5 9-commit RTX 5090 optimization series (and optional vendored llama.cpp patch)
 # onto an Indras-Mirror/Xolotl checkout with strict integrity checks,
 # atomic pre-flight 3-way dry-run validation, and automatic rollback on failure.
 #
@@ -22,18 +22,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 XOLOTL_BASE="ae7d6c8555740510bd9658f436b96a2f02291b80"
 LLAMA_BASE="6050b467c07a95c7b87debd4ddac2f8ba8d9b807"
-EXPECTED_PATCH_COUNT=7
+EXPECTED_PATCH_COUNT=9
 LLAMA_PATCH_NAME="llama.cpp-6050b467-full.patch"
 
 declare -A EXPECTED_SHA256=(
-  ["0001-opt-compat-GSQ-RCO-IQ1_M-vision-bias-support-and-nat.patch"]="c366d610f7ff06757f066778dc260f14013e69a59b3f5f0e84d7cf8e435d660c"
-  ["0002-opt-engram-Zen-5-AVX-512-IQ4_NL-dequantization-and-S.patch"]="f8d2d0880503b4e1ff39c8110a16d30bc28e81904fb0eb7f19ebf45a8b4a35a8"
-  ["0003-opt-moe-partial-VRAM-resident-skip-and-tail-protecti.patch"]="92c529d885e2ec7070e9b857efe66b03a1af1a0776d165813afb055c141e10f6"
-  ["0004-opt-prefill-async-multi-span-dense-batching-upload_s.patch"]="e84e7b38c427e113758cd7f8b0bcf726a662cf2d41b09b49ecaadef925818046"
-  ["0005-opt-decode-fast-async-DSpark-zero-sync-pass_v-taps-c.patch"]="70dbda30e0691dc54d285d0cadf9cfe370f2e9613f8d0091ae38d272d8cec9ac"
-  ["0006-opt-exact-zero-copy-D3-O_DIRECT-device-direct-pass_v.patch"]="27691ae6cc3b26f38ef4cb75c63fb3d3e29c38239b8a1d2771068ea4b4cffc88"
-  ["0007-opt-lora-full-82-projection-FP32-lora-with-engram_kv.patch"]="f0c9a0d9b50a3ed64602bd6920f47428583fa5670a2e1a77fd2f0cdd18958c74"
-  ["llama.cpp-6050b467-full.patch"]="0858d545228b25fe5177987e7a06168d860614e2768fbd5f6708f41b8db9930b"
+  ["0001-opt-compat-GSQ-RCO-IQ1_M-vision-bias-support-and-nat.patch"]="b9b5703ab2a96583eb73319c62eba93f0a323752453468889636491601492638"
+  ["0002-opt-engram-Zen-5-AVX-512-IQ4_NL-dequantization-and-S.patch"]="8e6fcfb43d3fc2e292ada216f47e48f7c62ef56865f030d62156c0d80cdd7c35"
+  ["0003-opt-moe-partial-VRAM-resident-skip-and-tail-protecti.patch"]="b0520a39660de0d93c954cb651a2fbdd57b728f5b1484ac146461a3df1a32605"
+  ["0004-opt-prefill-async-multi-span-dense-batching-upload_s.patch"]="46201a2a5d2e3bfb6a986d4b0ce5ac16a98105108d81e91f267c4e276d4a7b39"
+  ["0005-opt-decode-fast-async-DSpark-zero-sync-pass_v-taps-c.patch"]="41b002836529585bfc75302328798552d35ecdce7921cebee9e27f271316bc0d"
+  ["0006-opt-exact-zero-copy-D3-O_DIRECT-device-direct-pass_v.patch"]="c6d128f1eebdd59c95b6fad64a67fc1df0f3b6dcf795b6cb127050e0b3427d3c"
+  ["0007-opt-lora-full-82-projection-FP32-lora-with-engram_kv.patch"]="3313510716ead20be8f012482c825a2a683706df3099c8c1868fd1a1347901ad"
+  ["0008-Opt-v5-speedups-for-DS4.1-prefill-and-multi-token-de.patch"]="038befc7be4abc1eb5f0c6734e50b8bb93ca2dcc4d97cbe2d2aee575d610e0d8"
+  ["0009-Opt-v5-discard-pending-multi-token-prefetch-on-Atten.patch"]="eb95a2979d1fc85b14b7b07cda34cb33833c80c2fe3e4b6455f91d4f652b1baf"
+  ["llama.cpp-6050b467-full.patch"]="a90f592d543271e6aa002669441e9ab905594e99f95b78311fd11670140a9f6b"
 )
 
 PATCH_NAMES=(
@@ -44,6 +46,8 @@ PATCH_NAMES=(
   "0005-opt-decode-fast-async-DSpark-zero-sync-pass_v-taps-c.patch"
   "0006-opt-exact-zero-copy-D3-O_DIRECT-device-direct-pass_v.patch"
   "0007-opt-lora-full-82-projection-FP32-lora-with-engram_kv.patch"
+  "0008-Opt-v5-speedups-for-DS4.1-prefill-and-multi-token-de.patch"
+  "0009-Opt-v5-discard-pending-multi-token-prefetch-on-Atten.patch"
 )
 
 usage() {
@@ -99,7 +103,7 @@ if [[ -z "$TARGET" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 1. Verify patch set completeness (exact count == 7) & SHA-256 checksums
+# 1. Verify patch set completeness (exact count == 9) & SHA-256 checksums
 # ---------------------------------------------------------------------------
 if ! command -v sha256sum >/dev/null 2>&1; then
   echo "Error: sha256sum is required for patch integrity verification." >&2
@@ -108,7 +112,7 @@ fi
 
 mapfile -t FOUND_PATCHES < <(find "$SCRIPT_DIR" -maxdepth 1 -name '000*.patch' | sort)
 if [[ "${#FOUND_PATCHES[@]}" -ne "$EXPECTED_PATCH_COUNT" ]]; then
-  echo "Error: expected exactly $EXPECTED_PATCH_COUNT series patches (0001..0007), found ${#FOUND_PATCHES[@]} in $SCRIPT_DIR" >&2
+  echo "Error: expected exactly $EXPECTED_PATCH_COUNT series patches (0001..0009), found ${#FOUND_PATCHES[@]} in $SCRIPT_DIR" >&2
   exit 1
 fi
 
@@ -154,6 +158,10 @@ if [[ ! -d "$TARGET" ]] || ! git -C "$TARGET" rev-parse --is-inside-work-tree >/
 fi
 TARGET="$(cd "$TARGET" && pwd)"
 
+if [[ -n "$(git -C "$TARGET" rev-parse --show-prefix)" || -d "$(git -C "$TARGET" rev-parse --path-format=absolute --git-path rebase-apply)" ]]; then
+  echo "Error: use the Xolotl repository root with no git am/rebase in progress." >&2
+  exit 1
+fi
 ORIG_XOLOTL_HEAD="$(git -C "$TARGET" rev-parse HEAD)"
 ORIG_XOLOTL_REF="$(git -C "$TARGET" symbolic-ref -q --short HEAD || true)"
 HEAD_SHORT="${ORIG_XOLOTL_HEAD:0:8}"
@@ -191,6 +199,10 @@ if [[ "$WITH_LLAMA" -eq 1 ]]; then
     echo "Error: '$LLAMA_DIR' is not a valid git working tree." >&2
     exit 1
   fi
+  if [[ -n "$(git -C "$LLAMA_DIR" rev-parse --show-prefix)" ]]; then
+    echo "Error: expected an independent llama.cpp checkout in $LLAMA_DIR." >&2
+    exit 1
+  fi
   ORIG_LLAMA_HEAD="$(git -C "$LLAMA_DIR" rev-parse HEAD)"
   if [[ "$ORIG_LLAMA_HEAD" != "$LLAMA_BASE" ]]; then
     if [[ "$ALLOW_LLAMA_BASE_MISMATCH" -eq 1 ]]; then
@@ -224,17 +236,18 @@ cleanup_and_rollback() {
   if [[ "$APPLYING" -eq 1 && "$rc" -ne 0 ]]; then
     echo "Error: patch application failed (exit $rc); rolling back ..." >&2
     if [[ "$XOLOTL_MODIFIED" -eq 1 ]]; then
-      git -C "$TARGET" am --abort >/dev/null 2>&1 || true
-      if [[ -n "$ORIG_XOLOTL_REF" ]]; then
-        git -C "$TARGET" checkout -f "$ORIG_XOLOTL_REF" >/dev/null 2>&1 || true
+      if [[ -d "$(git -C "$TARGET" rev-parse --path-format=absolute --git-path rebase-apply)" ]]; then
+        git -C "$TARGET" am --abort || echo "Error: inspect git am state in $TARGET" >&2
       fi
-      git -C "$TARGET" reset --hard "$ORIG_XOLOTL_HEAD" >/dev/null 2>&1 || true
-      echo "  rolled back Xolotl to $ORIG_XOLOTL_HEAD" >&2
+      if [[ "$CHECKOUT_TESTED_BASE" -eq 1 && "$ORIG_XOLOTL_HEAD" != "$XOLOTL_BASE" ]]; then
+        git -C "$TARGET" checkout "${ORIG_XOLOTL_REF:-$ORIG_XOLOTL_HEAD}"
+      fi
+      if [[ "$(git -C "$TARGET" rev-parse HEAD)" != "$ORIG_XOLOTL_HEAD" ]]; then
+        echo "Error: inspect Xolotl HEAD (original $ORIG_XOLOTL_HEAD)" >&2
+      fi
     fi
-    if [[ "$LLAMA_MODIFIED" -eq 1 && -n "$ORIG_LLAMA_HEAD" ]]; then
-      git -C "$LLAMA_DIR" checkout -- . >/dev/null 2>&1 || true
-      git -C "$LLAMA_DIR" clean -fd >/dev/null 2>&1 || true
-      echo "  rolled back third_party/llama.cpp to $ORIG_LLAMA_HEAD" >&2
+    if [[ "$LLAMA_MODIFIED" -eq 1 ]]; then
+      git -C "$LLAMA_DIR" apply -R "$LLAMA_PATCH" || echo "Error: inspect llama.cpp before retrying" >&2
     fi
   fi
   if [[ -n "$TMP_WT" ]]; then
@@ -285,8 +298,8 @@ fi
 
 if [[ "$WITH_LLAMA" -eq 1 ]]; then
   echo "Applying vendored llama.cpp patch to $LLAMA_DIR ..."
-  LLAMA_MODIFIED=1
   git -C "$LLAMA_DIR" apply "$LLAMA_PATCH"
+  LLAMA_MODIFIED=1
 fi
 
 echo "Applying $EXPECTED_PATCH_COUNT Xolotl patches with git am --3way to $TARGET ..."
