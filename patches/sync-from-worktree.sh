@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Export the sanitized topic patch series (000*.patch) from a patched Xolotl worktree
+# Export the sanitized topic patch series ([0-9][0-9][0-9][0-9]-*.patch) from a patched Xolotl worktree
 # into patches/ and automatically update XOLOTL_BASE + EXPECTED_SHA256 in apply-patches.sh.
 #
 # Safety checks enforced before touching patches/:
@@ -133,8 +133,8 @@ cleanup() {
   set +e
   if [[ "$ROLLBACK_NEEDED" -eq 1 && -n "$SWAP_BACKUP_DIR" && -d "$SWAP_BACKUP_DIR" ]]; then
     echo "[ERROR] Swap failed (exit $rc); rolling back $SCRIPT_DIR ..." >&2
-    rm -f "$SCRIPT_DIR"/000*.patch >/dev/null 2>&1 || true
-    for bf in "$SWAP_BACKUP_DIR"/000*.patch; do
+    rm -f "$SCRIPT_DIR"/[0-9][0-9][0-9][0-9]-*.patch >/dev/null 2>&1 || true
+    for bf in "$SWAP_BACKUP_DIR"/[0-9][0-9][0-9][0-9]-*.patch; do
       [[ -e "$bf" ]] && mv -f "$bf" "$SCRIPT_DIR/$(basename "$bf")" >/dev/null 2>&1 || true
     done
     if [[ -f "$SWAP_BACKUP_DIR/apply-patches.sh" ]]; then
@@ -170,7 +170,7 @@ trap cleanup EXIT
 TMP_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/xolotl-patch-stage.XXXXXX")"
 git -C "$WORKTREE_DIR" format-patch -q "${BASE_SHA}..${BRANCH_SHA}" -o "$TMP_STAGE"
 
-mapfile -t EXPORTED < <(find "$TMP_STAGE" -maxdepth 1 -name '000*.patch' | sort)
+mapfile -t EXPORTED < <(find "$TMP_STAGE" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-*.patch' | sort)
 if [[ "${#EXPORTED[@]}" -ne "$COMMIT_COUNT" ]]; then
   echo "Error: expected $COMMIT_COUNT exported patches, found ${#EXPORTED[@]}." >&2
   exit 1
@@ -184,7 +184,7 @@ from pathlib import Path
 export_dir = Path(sys.argv[1])
 sanitized_from = sys.argv[2]
 
-for p in sorted(export_dir.glob("000*.patch")):
+for p in sorted(export_dir.glob("[0-9][0-9][0-9][0-9]-*.patch")):
     lines = p.read_text(encoding="utf-8", errors="surrogateescape").splitlines(keepends=True)
     in_header = True
     replaced = False
@@ -218,7 +218,7 @@ base_sha = sys.argv[3]
 llama_name = sys.argv[4]
 update_llama_sha = sys.argv[5] == "1"
 
-series = sorted(patch_dir.glob("000*.patch"))
+series = sorted(patch_dir.glob("[0-9][0-9][0-9][0-9]-*.patch"))
 llama_patch = patch_dir / llama_name
 if not llama_patch.is_file() or llama_patch.stat().st_size == 0:
     raise RuntimeError(f"Missing or empty companion patch: {llama_patch}")
@@ -415,13 +415,13 @@ cp -p "$STAGED_APPLY" "$SWAP_NEW_DIR/apply-patches.sh"
 chmod +x "$SWAP_NEW_DIR/apply-patches.sh"
 
 # Complete full backup via cp -p BEFORE setting ROLLBACK_NEEDED=1 or modifying SCRIPT_DIR
-mapfile -t EXISTING_PATCHES < <(find "$SCRIPT_DIR" -maxdepth 1 -name '000*.patch' | sort)
+mapfile -t EXISTING_PATCHES < <(find "$SCRIPT_DIR" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-*.patch' | sort)
 cp -p "$APPLY_SCRIPT" "$SWAP_BACKUP_DIR/apply-patches.sh"
 for old in "${EXISTING_PATCHES[@]}"; do
   cp -p "$old" "$SWAP_BACKUP_DIR/$(basename "$old")"
 done
 
-mapfile -t BACKED_UP_PATCHES < <(find "$SWAP_BACKUP_DIR" -maxdepth 1 -name '000*.patch' | sort)
+mapfile -t BACKED_UP_PATCHES < <(find "$SWAP_BACKUP_DIR" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-*.patch' | sort)
 if [[ "${#BACKED_UP_PATCHES[@]}" -ne "${#EXISTING_PATCHES[@]}" || ! -f "$SWAP_BACKUP_DIR/apply-patches.sh" ]]; then
   echo "[ERROR] Backup verification failed before swap; production patches/ was not modified." >&2
   exit 1
@@ -430,15 +430,15 @@ fi
 # Begin critical section: both SWAP_NEW_DIR and SWAP_BACKUP_DIR are now 100% populated
 ROLLBACK_NEEDED=1
 
-rm -f "$SCRIPT_DIR"/000*.patch
-for new in "$SWAP_NEW_DIR"/000*.patch; do
+rm -f "$SCRIPT_DIR"/[0-9][0-9][0-9][0-9]-*.patch
+for new in "$SWAP_NEW_DIR"/[0-9][0-9][0-9][0-9]-*.patch; do
   mv "$new" "$SCRIPT_DIR/$(basename "$new")"
 done
 mv -f "$SWAP_NEW_DIR/apply-patches.sh" "$SCRIPT_DIR/apply-patches.sh"
 chmod +x "$SCRIPT_DIR/apply-patches.sh"
 
 # Post-swap sanity check
-mapfile -t INSTALLED < <(find "$SCRIPT_DIR" -maxdepth 1 -name '000*.patch' | sort)
+mapfile -t INSTALLED < <(find "$SCRIPT_DIR" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-*.patch' | sort)
 if [[ "${#INSTALLED[@]}" -ne "${#EXPORTED[@]}" || ! -x "$SCRIPT_DIR/apply-patches.sh" ]]; then
   echo "[ERROR] Post-swap sanity check failed; triggering rollback." >&2
   exit 1
@@ -447,4 +447,4 @@ fi
 ROLLBACK_NEEDED=0
 
 echo ""
-echo "Updated $SCRIPT_DIR/000*.patch and $APPLY_SCRIPT (XOLOTL_BASE=$BASE_SHA)."
+echo "Updated $SCRIPT_DIR/[0-9][0-9][0-9][0-9]-*.patch and $APPLY_SCRIPT (XOLOTL_BASE=$BASE_SHA)."

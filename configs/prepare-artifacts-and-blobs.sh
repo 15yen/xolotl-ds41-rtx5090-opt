@@ -7,7 +7,7 @@ set -euo pipefail
 # Mode 1 (default):
 #   Use the bundled artifacts/rank-ista-1214-opt.bin and artifacts/dspark-1214-opt-counts.txt,
 #   copy them into <XOLOTL_DIR>/local/, build Primary (135 GiB, all 15,360 experts) and
-#   Mirror (65 GiB, coldest 8,046 experts) blobs with `ds41_generate --build-mirror`,
+#   Mirror (~78.15 GiB, 8,046 tail + 1,650 head) blobs with `ds41_generate --build-mirror`,
 #   and byte-verify both blobs against the source GGUF with `--check-mirror`.
 #
 # Mode 2 (--regenerate-rank):
@@ -23,7 +23,7 @@ set -euo pipefail
 #     --primary-out <PRIMARY_NVME_DIR/xolotl-opt-ista-1214.experts.primary> \
 #     --mirror-out <MIRROR_NVME_DIR/xolotl-opt-ista-1214.experts.mirror> \
 #     [--engram <MODEL_DIR/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf>] \
-#     [--primary-gib 135] [--mirror-gib 65] \
+#     [--primary-gib 135] [--mirror-gib 79] \
 #     [--regenerate-rank --calib-ids <TOKENS.i32>] \
 #     [--route-log <PATH>] [--rank-out <PATH>] [--skip-blobs] [--skip-check]
 
@@ -41,7 +41,7 @@ ENGRAM=""
 PRIMARY_OUT=""
 MIRROR_OUT=""
 PRIMARY_GIB="135"
-MIRROR_GIB="65"
+MIRROR_GIB="79"
 REGEN_RANK=0
 CALIB_IDS=""
 ROUTE_LOG=""
@@ -164,13 +164,62 @@ if [[ -z "$PRIMARY_OUT" || -z "$MIRROR_OUT" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Step 2: Build Primary (all 15,360 experts) & Mirror (coldest tail) blobs
+# Step 2: Keep the full rank for Primary and runtime placement. The engine
+# reverses --rank, so store the head in reverse before the original tail.
+# A larger byte cap alone would select the wrong experts.
 # ---------------------------------------------------------------------------
-echo "Building Primary aligned blob ($PRIMARY_GIB GiB cap -> all 15,360 experts): $PRIMARY_OUT"
-"$ENGINE" -m "$MODEL" --rank "$RANK_PATH" --build-mirror "$PRIMARY_OUT" --mirror-gib "$PRIMARY_GIB"
+if [[ -e "$MIRROR_OUT" || -L "$MIRROR_OUT" || "$(realpath -m -- "$MIRROR_OUT")" == "$(realpath -m -- "$PRIMARY_OUT")" ]]; then
+  echo "Error: choose a new mirror path separate from Primary: $MIRROR_OUT" >&2
+  exit 1
+fi
+MIRROR_RANK=$(mktemp)
+trap 'rm -f -- "$MIRROR_RANK"' EXIT
+python3 - "$RANK_PATH" "$MIRROR_RANK" <<'PY'
+from pathlib import Path
+import struct
+import sys
 
-echo "Building Mirror aligned blob ($MIRROR_GIB GiB cap -> coldest experts): $MIRROR_OUT"
-"$ENGINE" -m "$MODEL" --rank "$RANK_PATH" --build-mirror "$MIRROR_OUT" --mirror-gib "$MIRROR_GIB"
+pair = struct.Struct("<ii")
+rank = list(pair.iter_unpack(Path(sys.argv[1]).read_bytes()))
+if len(rank) != 15360 or len(set(rank)) != 15360:
+    sys.exit("Expected a complete rank of 15,360 distinct experts")
+selected = rank[:1650][::-1] + rank[-8046:]
+Path(sys.argv[2]).write_bytes(b"".join(pair.pack(*key) for key in selected))
+PY
+
+# Check membership even when the caller skips the full GGUF byte comparison.
+check_index() {
+  python3 - "$1" "$2" <<'PY'
+from pathlib import Path
+import struct
+import sys
+
+expected = list(struct.iter_unpack("<ii", Path(sys.argv[2]).read_bytes()))
+with open(sys.argv[1], "rb") as blob:
+    magic, _, count, _ = struct.unpack("<8sQQQ", blob.read(32))
+    if magic != b"S41MIRR1" or count != len(expected):
+        sys.exit(f"{blob.name}: expected {len(expected)} experts, check the file and capacity cap")
+    actual = list(struct.iter_unpack("<ii8x", blob.read(16 * count)))
+    if actual != expected[::-1]:
+        sys.exit(f"{blob.name}: unexpected expert index")
+    print(f"OK: {count:,} expert IDs and order verified in {blob.name}")
+PY
+}
+
+if [[ -f "$PRIMARY_OUT" ]]; then
+  echo "Using existing Primary blob: $PRIMARY_OUT"
+elif [[ -e "$PRIMARY_OUT" || -L "$PRIMARY_OUT" ]]; then
+  echo "Error: invalid Primary path: $PRIMARY_OUT" >&2
+  exit 1
+else
+  echo "Building Primary aligned blob ($PRIMARY_GIB GiB cap, all 15,360 experts): $PRIMARY_OUT"
+  "$ENGINE" -m "$MODEL" --rank "$RANK_PATH" --build-mirror "$PRIMARY_OUT" --mirror-gib "$PRIMARY_GIB"
+fi
+check_index "$PRIMARY_OUT" "$RANK_PATH"
+
+echo "Building Mirror aligned blob ($MIRROR_GIB GiB cap, 9,696 experts): $MIRROR_OUT"
+"$ENGINE" -m "$MODEL" --rank "$MIRROR_RANK" --build-mirror "$MIRROR_OUT" --mirror-gib "$MIRROR_GIB"
+check_index "$MIRROR_OUT" "$MIRROR_RANK"
 
 # ---------------------------------------------------------------------------
 # Step 3: Verify both blobs byte-for-byte against the source GGUF

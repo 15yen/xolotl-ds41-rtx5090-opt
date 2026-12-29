@@ -17,7 +17,7 @@ export GGML_NO_BACKTRACE=1
 export STRATA_NO_LARGEPAGES="${STRATA_NO_LARGEPAGES:-1}"
 export STRATA_TEXT_LOG="${STRATA_TEXT_LOG:-0}"
 
-# ---- Memory, Dual-NVMe Aligned Zero-Copy I/O & Partial Resident Arena Skip (Opt v4) ----
+# ---- Memory, Dual-NVMe Aligned Zero-Copy I/O & Partial Resident Arena Skip ----
 export STRATA_DENSE_REQUANT="${STRATA_DENSE_REQUANT-q6_K}"
 export STRATA_DROP_MMAP="${STRATA_DROP_MMAP:-1}"
 export STRATA_EMBD_RAM="${STRATA_EMBD_RAM:-1}"
@@ -35,7 +35,7 @@ export STRATA_BLOB_MIRROR_SHARE="${STRATA_BLOB_MIRROR_SHARE:-0.28}"
 export STRATA_MIRROR_POLICY="${STRATA_MIRROR_POLICY:-2}"
 export STRATA_MIRROR_BW="${STRATA_MIRROR_BW:-0.33}"
 
-# ---- Wide-Batch, Async Multi-Span & Tensor-Core Prefill Stack (Opt v2) ----
+# ---- Wide-Batch, Async Multi-Span & Tensor-Core Prefill Stack ----
 export STRATA_MMQ_IQ1M="${STRATA_MMQ_IQ1M:-1}"
 export STRATA_WIDE_PROMPT="${STRATA_WIDE_PROMPT:-1}"
 export STRATA_ASYNC_SPANS="${STRATA_ASYNC_SPANS:-1}"
@@ -54,7 +54,7 @@ export STRATA_CHUNK_CPU="${STRATA_CHUNK_CPU:-1}"
 export STRATA_WAVE_THREADS="${STRATA_WAVE_THREADS:-32}"
 export STRATA_WAVE_PARTS="${STRATA_WAVE_PARTS:-8}"
 
-# ---- Short-Turn / Keep-Cache Tuning (Opt v4: ~100 ms zero-file regrow) ----
+# ---- Short-Turn / Keep-Cache Tuning ----
 export STRATA_SERVE_STEP_MAX="${STRATA_SERVE_STEP_MAX:-32}"
 export STRATA_SERVE_BATCH_MIN="${STRATA_SERVE_BATCH_MIN:-32}"
 export STRATA_SERVE_PASS_BIAS="${STRATA_SERVE_PASS_BIAS:-0}"
@@ -65,8 +65,13 @@ export STRATA_SERVE_RESEED_PAD_GIB="${STRATA_SERVE_RESEED_PAD_GIB:-0.40}"
 export STRATA_SERVE_REGROW_FREE_GIB="${STRATA_SERVE_REGROW_FREE_GIB:-0.85}"
 export STRATA_SERVE_PREFIX_SAVE="${STRATA_SERVE_PREFIX_SAVE:-1}"
 
-# ---- Lossless Sampled DSpark + Per-Regime Cost Window + Fast Async Drafter (Opt v3) ----
+# ---- Lossless Sampled DSpark + Per-Regime Cost Window + Fast Async Drafter ----
 export STRATA_SERVE_DSPARK="${STRATA_SERVE_DSPARK-$MODEL_DIR/DeepSeek-V4.1-Flash-1214-DSpark-xolotl.gguf}"
+# Converted draft weights stay private and separate from the expert mirror.
+if [[ -n "$STRATA_SERVE_DSPARK" ]]; then
+  export STRATA_DSPARK_REQUANT_CACHE="${STRATA_DSPARK_REQUANT_CACHE:-$XOLOTL_DIR/local/dspark-cache}"
+  mkdir -p -m 700 -- "$STRATA_DSPARK_REQUANT_CACHE" || echo "Warning: DSpark will convert without a disk cache." >&2
+fi
 # Copied from artifacts/dspark-1214-opt-counts.txt by configs/prepare-artifacts-and-blobs.sh
 # (or set OPT_REPO_DIR to point directly at this companion repo's artifacts/ directory).
 DEFAULT_DSPARK_COUNTS="$XOLOTL_DIR/local/dspark-1214-opt-counts.txt"
@@ -89,7 +94,7 @@ export STRATA_DSPARK_STASH="${STRATA_DSPARK_STASH:-1}"
 export STRATA_SERVE_LOOKUP="${STRATA_SERVE_LOOKUP:-14}"
 export STRATA_SERVE_DSPARK_EVICT="${STRATA_SERVE_DSPARK_EVICT:-16384}"
 
-# ---- Full RTX 5090 Decode, Zero-Copy Dual-NVMe O_DIRECT & Device-Direct Multi-Token Verify Pipeline (Opt v4) ----
+# ---- Full RTX 5090 Decode, Zero-Copy Dual-NVMe O_DIRECT & Device-Direct Multi-Token Verify Pipeline ----
 export STRATA_PASSV_FPRED="${STRATA_PASSV_FPRED:-1}"
 export STRATA_TAP_ASYNC="${STRATA_TAP_ASYNC:-1}"
 export STRATA_HEAD_CACHE="${STRATA_HEAD_CACHE:-1}"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Apply the Opt v5 9-commit RTX 5090 optimization series (and optional vendored llama.cpp patch)
+# Apply the RTX 5090 optimization series (and optional vendored llama.cpp patch)
 # onto an Indras-Mirror/Xolotl checkout with strict integrity checks,
 # atomic pre-flight 3-way dry-run validation, and automatic rollback on failure.
 #
@@ -20,22 +20,25 @@ set -euo pipefail
 #   -h, --help                  Show this help
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-XOLOTL_BASE="ae7d6c8555740510bd9658f436b96a2f02291b80"
+XOLOTL_BASE="9325d07c0442c4478e37bdb08be7552303f2bdc3"
 LLAMA_BASE="6050b467c07a95c7b87debd4ddac2f8ba8d9b807"
-EXPECTED_PATCH_COUNT=9
+EXPECTED_PATCH_COUNT=12
 LLAMA_PATCH_NAME="llama.cpp-6050b467-full.patch"
 
 declare -A EXPECTED_SHA256=(
-  ["0001-opt-compat-GSQ-RCO-IQ1_M-vision-bias-support-and-nat.patch"]="b9b5703ab2a96583eb73319c62eba93f0a323752453468889636491601492638"
-  ["0002-opt-engram-Zen-5-AVX-512-IQ4_NL-dequantization-and-S.patch"]="8e6fcfb43d3fc2e292ada216f47e48f7c62ef56865f030d62156c0d80cdd7c35"
-  ["0003-opt-moe-partial-VRAM-resident-skip-and-tail-protecti.patch"]="b0520a39660de0d93c954cb651a2fbdd57b728f5b1484ac146461a3df1a32605"
-  ["0004-opt-prefill-async-multi-span-dense-batching-upload_s.patch"]="46201a2a5d2e3bfb6a986d4b0ce5ac16a98105108d81e91f267c4e276d4a7b39"
-  ["0005-opt-decode-fast-async-DSpark-zero-sync-pass_v-taps-c.patch"]="41b002836529585bfc75302328798552d35ecdce7921cebee9e27f271316bc0d"
-  ["0006-opt-exact-zero-copy-D3-O_DIRECT-device-direct-pass_v.patch"]="c6d128f1eebdd59c95b6fad64a67fc1df0f3b6dcf795b6cb127050e0b3427d3c"
-  ["0007-opt-lora-full-82-projection-FP32-lora-with-engram_kv.patch"]="3313510716ead20be8f012482c825a2a683706df3099c8c1868fd1a1347901ad"
-  ["0008-Opt-v5-speedups-for-DS4.1-prefill-and-multi-token-de.patch"]="038befc7be4abc1eb5f0c6734e50b8bb93ca2dcc4d97cbe2d2aee575d610e0d8"
-  ["0009-Opt-v5-discard-pending-multi-token-prefetch-on-Atten.patch"]="eb95a2979d1fc85b14b7b07cda34cb33833c80c2fe3e4b6455f91d4f652b1baf"
-  ["llama.cpp-6050b467-full.patch"]="a90f592d543271e6aa002669441e9ab905594e99f95b78311fd11670140a9f6b"
+  ["0001-opt-compat-GSQ-RCO-IQ1_M-vision-bias-support-and-nat.patch"]="0e68eaece4282b50255f9a6a38700cc02335521b5a5cb914e98de4be5791fa27"
+  ["0002-opt-engram-Zen-5-AVX-512-IQ4_NL-dequantization-and-S.patch"]="28156ffd9d30fc9eab26e3b68d6285f4cdf322853fd1737c33578e381dc9c220"
+  ["0003-opt-moe-partial-VRAM-resident-skip-and-tail-protecti.patch"]="89b49c9f486183c95594b227d690af959fab3271587966d6f6955ed9d6dfb293"
+  ["0004-opt-prefill-async-multi-span-dense-batching-upload_s.patch"]="c1fa154a741ca5067bba93d89b8c75e91482f11fde777e70973781f265088d54"
+  ["0005-opt-decode-fast-async-DSpark-zero-sync-pass_v-taps-c.patch"]="6420f51c11faae8003c6b2a7b2da725715604667d652f8484f3a6a5ba3490cdb"
+  ["0006-opt-exact-zero-copy-D3-O_DIRECT-device-direct-pass_v.patch"]="33991344bc18ca9d01d5992614a5f7e8f4c92270d64fa8aab6fdcd28624808f6"
+  ["0007-opt-lora-full-82-projection-FP32-lora-with-engram_kv.patch"]="273916225670a209d77bee37f24af62102523384a87a0f06c045e4d3109d4489"
+  ["0008-Opt-v5-speedups-for-DS4.1-prefill-and-multi-token-de.patch"]="090f81dd66a8c86989044707831f0d1d578c87e09305a42de17229a3b4bc2425"
+  ["0009-Opt-v5-discard-pending-multi-token-prefetch-on-Atten.patch"]="4469e78d71db3fc5755dc83fb72e20dbcda916b386e1ec170557e1a9dfb1db8b"
+  ["0010-opt-prefill-improve-MMQ-dense-and-Engram-paths.patch"]="4128ba84818d866b2b314b19343f53c8a936eac2a10d0daf8106e134e4e2c840"
+  ["0011-opt-dspark-cache-converted-draft-weights.patch"]="e23f3ef2d1b08a707eb9ba6a7bd30e02adead773c5e24eb8e64a8c8ca3ef2bf3"
+  ["0012-opt-moe-reuse-transfers-and-bound-host-retention.patch"]="88c610bd444579f5a16fa9b71ff74972de2cefe956dfbc9ed8a61a4cf85bc14f"
+  ["llama.cpp-6050b467-full.patch"]="b5d6fb78e6084c8179ba7234f3bdd9a0c8cb8ee3c55ff829bb34b097e16d83bf"
 )
 
 PATCH_NAMES=(
@@ -48,6 +51,9 @@ PATCH_NAMES=(
   "0007-opt-lora-full-82-projection-FP32-lora-with-engram_kv.patch"
   "0008-Opt-v5-speedups-for-DS4.1-prefill-and-multi-token-de.patch"
   "0009-Opt-v5-discard-pending-multi-token-prefetch-on-Atten.patch"
+  "0010-opt-prefill-improve-MMQ-dense-and-Engram-paths.patch"
+  "0011-opt-dspark-cache-converted-draft-weights.patch"
+  "0012-opt-moe-reuse-transfers-and-bound-host-retention.patch"
 )
 
 usage() {
@@ -103,16 +109,16 @@ if [[ -z "$TARGET" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 1. Verify patch set completeness (exact count == 9) & SHA-256 checksums
+# 1. Verify patch set completeness & SHA-256 checksums
 # ---------------------------------------------------------------------------
 if ! command -v sha256sum >/dev/null 2>&1; then
   echo "Error: sha256sum is required for patch integrity verification." >&2
   exit 1
 fi
 
-mapfile -t FOUND_PATCHES < <(find "$SCRIPT_DIR" -maxdepth 1 -name '000*.patch' | sort)
+mapfile -t FOUND_PATCHES < <(find "$SCRIPT_DIR" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-*.patch' | sort)
 if [[ "${#FOUND_PATCHES[@]}" -ne "$EXPECTED_PATCH_COUNT" ]]; then
-  echo "Error: expected exactly $EXPECTED_PATCH_COUNT series patches (0001..0009), found ${#FOUND_PATCHES[@]} in $SCRIPT_DIR" >&2
+  echo "Error: expected exactly $EXPECTED_PATCH_COUNT series patches, found ${#FOUND_PATCHES[@]} in $SCRIPT_DIR" >&2
   exit 1
 fi
 

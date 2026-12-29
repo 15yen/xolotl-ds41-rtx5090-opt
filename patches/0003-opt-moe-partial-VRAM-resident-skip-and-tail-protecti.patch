@@ -1,8 +1,8 @@
-From 3fbecccd41fbf346076b519f3fc373e708c80734 Mon Sep 17 00:00:00 2001
+From dfbaf0b17dacd8dd4be9a01a48e8e4574d63f850 Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Sat, 19 Dec 2026 19:56:52 +0900
-Subject: [PATCH 3/9] opt(moe): partial VRAM-resident skip and tail protection
- in RAM arena
+Subject: [PATCH 03/12] opt(moe): partial VRAM-resident skip and tail
+ protection in RAM arena
 
 - Add STRATA_ARENA_SKIP_HEAD / STRATA_ARENA_SKIP_GIB in arena_order() so auto-slots (--serve)
   omits only top never-evicted VRAM experts from the 70 GiB pinned RAM arena

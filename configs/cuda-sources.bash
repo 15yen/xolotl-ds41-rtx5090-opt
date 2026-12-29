@@ -1,4 +1,4 @@
-# Shared by the builder and the incremental updater. Call from each repository
+# Used by the builder. Call from each repository
 # root with a private GIT_INDEX_FILE populated from HEAD, never the user's index.
 check_cuda_sources() {
   local -a patterns
@@ -9,8 +9,8 @@ check_cuda_sources() {
       patterns=(':(glob)third_party/exllamav3/coop/quant/comp_units/exl3_moe_coop_inst_*.cu')
       ;;
     llama)
-      # The cumulative patch adds seven files, often still untracked.
-      git add -f -- ggml/src/ggml-common-tq.h ggml/src/ggml-cuda/{mmid-back.cu,mmid-back.cuh,tq-lut-i8.cuh,template-instances/mmq-instance-tqp{5,6,7}.cu}
+      # The cumulative patch adds nine files, often still untracked.
+      git add -f -- ggml/src/ggml-common-tq.h ggml/src/ggml-cuda/{dsv41-fp8.cuh,dsv41-oa.cuh,mmid-back.cu,mmid-back.cuh,tq-lut-i8.cuh,template-instances/mmq-instance-tqp{5,6,7}.cu}
       # ggml/src/ggml-cuda/CMakeLists.txt uses non-recursive globs.
       # fattn-vec instances are selected by exact name, not by glob.
       patterns=(

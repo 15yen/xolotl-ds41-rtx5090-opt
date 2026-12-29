@@ -56,11 +56,11 @@ python3 benchmarks/scripts/tokenize_ppl_corpus.py \
   --mirror-out <MIRROR_NVME_DIR>/xolotl-opt-ista-1214.experts.mirror
 ```
 
-This verifies the SHA-256 checksums, copies `rank-ista-1214-opt.bin` and `dspark-1214-opt-counts.txt` into `<XOLOTL_DIR>/local/`, builds:
-- Primary aligned blob (`--mirror-gib 135`, all **15,360** experts)
-- Mirror aligned blob (`--mirror-gib 65`, coldest **8,046** experts)
+This verifies the SHA-256 checksums, copies `rank-ista-1214-opt.bin` and `dspark-1214-opt-counts.txt` into `<XOLOTL_DIR>/local/` and prepares two blobs.
+- Primary aligned blob (`--mirror-gib 135`, all **15,360** experts, reused if present)
+- One mirror (~78.15 GiB under a 79 GiB cap, **9,696** experts)
 
-and validates both blobs byte-for-byte against the source GGUF via `ds41_generate --check-mirror`.
+The engine reads the rank in reverse when building blobs. A temporary mirror rank selects the bottom 8,046 and top 1,650 experts, preserving the full rank for Primary and runtime use. The helper checks both indexes and validates both blobs byte-for-byte against the source GGUF via `ds41_generate --check-mirror`. Use a new mirror path when upgrading from v5. Regenerating the ranking can change membership.
 
 ## Regenerating Every Artifact From Scratch
 

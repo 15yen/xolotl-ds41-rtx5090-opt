@@ -1,0 +1,435 @@
+From 113b90943709cbcf6b6a2ee1d19d5d682c712b0b Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Tue, 29 Dec 2026 23:38:58 +0900
+Subject: [PATCH 11/12] opt(dspark): cache converted draft weights
+
+---
+ tools/v41/engine/ds41_draft_cache.hpp | 113 ++++++++++++++++++++++++++
+ tools/v41/engine/ds41_dspark.cpp      | 108 ++++++++++++++++++++----
+ tools/v41/engine/ds41_dspark.hpp      |   3 +
+ tools/v41/engine/ds41_host_room.hpp   |  71 ++++++++++++++++
+ 4 files changed, 280 insertions(+), 15 deletions(-)
+ create mode 100644 tools/v41/engine/ds41_draft_cache.hpp
+ create mode 100644 tools/v41/engine/ds41_host_room.hpp
+
+diff --git a/tools/v41/engine/ds41_draft_cache.hpp b/tools/v41/engine/ds41_draft_cache.hpp
+new file mode 100644
+index 000000000..132fcefad
+--- /dev/null
++++ b/tools/v41/engine/ds41_draft_cache.hpp
+@@ -0,0 +1,113 @@
++// Optional local cache of DSpark KEEP's existing MXFP4 -> Q2_K conversion.
++// Files live only in the explicitly supplied private directory. They contain
++// model weights. XXH3 detects stale data and accidental damage, not tampering.
++#pragma once
++
++#if defined(__linux__) && __has_include("../../../third_party/llama.cpp/vendor/hash/xxhash/xxhash.h")
++#define DS41_DRAFT_REQUANT_CACHE 1
++#include "ggml.h"
++#include <initializer_list>
++#define XXH_INLINE_ALL
++#include "../../../third_party/llama.cpp/vendor/hash/xxhash/xxhash.h"
++#undef XXH_INLINE_ALL
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <cstdlib>
++
++namespace ds41_draft_cache {
++class Entry {
++    int dir_ = -1;
++    char name_[64] = {};
++    size_t bytes_ = 0;
++    XXH128_hash_t key_ = {};
++    XXH128_hash_t checksum(const uint8_t * p) const {
++        XXH3_state_t s{};
++        XXH3_128bits_reset(&s);
++        XXH3_128bits_update(&s, &key_, sizeof(key_));
++        XXH3_128bits_update(&s, p, bytes_);
++        return XXH3_128bits_digest(&s);
++    }
++    static bool owned(const struct stat & st) {
++        return S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0022);
++    }
++public:
++    Entry(const Entry &) = delete;
++    Entry & operator=(const Entry &) = delete;
++    ~Entry() { if (dir_ >= 0) close(dir_); }
++
++    // Only called for validated, selected MXFP4 experts in their original
++    // ascending order. Never use a path, timestamp or a KEEP file as identity.
++    Entry(const void * data, const int32_t * ids, size_t count, size_t height,
++          size_t width, size_t srow, size_t drow, size_t bytes) : bytes_(bytes) {
++        const char * path = std::getenv("STRATA_DSPARK_REQUANT_CACHE");
++        if (!ids || !path || !*path || !count || !height || !srow || !drow ||
++            height > SIZE_MAX / srow || height > SIZE_MAX / drow ||
++            count > SIZE_MAX / (height * drow) || count * height * drow != bytes) return;
++        const int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
++        if (fd < 0) return;
++        struct stat st;
++        if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0077)) {
++            close(fd);
++            return;
++        }
++        dir_ = fd;
++        XXH3_state_t s{};
++        XXH3_128bits_reset(&s);
++        // Change this tag with the conversion implementation or binary format.
++        const char tag[] = "ds41-keep-mxfp4-q2_k-v1|" __VERSION__;
++        XXH3_128bits_update(&s, tag, sizeof(tag));
++        for (const char * id : {ggml_version(), ggml_commit()})
++            if (id) XXH3_128bits_update(&s, id, std::strlen(id) + 1);
++        const uint64_t layout[] = {count, height, width, srow, drow, bytes};
++        XXH3_128bits_update(&s, layout, sizeof(layout));
++        XXH3_128bits_update(&s, ids, count * sizeof(*ids));
++        const size_t unit = height * srow;
++        for (size_t i = 0; i < count; ++i)
++            XXH3_128bits_update(&s, (const uint8_t *) data + (size_t) ids[i] * unit, unit);
++        key_ = XXH3_128bits_digest(&s);
++        std::snprintf(name_, sizeof(name_), "%016llx%016llx.dspark-q2k",
++                      (unsigned long long) key_.high64, (unsigned long long) key_.low64);
++    }
++
++    bool read(uint8_t * dst) const {
++        if (dir_ < 0) return false;
++        const int fd = openat(dir_, name_, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
++        if (fd < 0) return false;
++        struct stat st;
++        if (fstat(fd, &st) || !owned(st) || (uint64_t) st.st_size != sizeof(key_) + bytes_) {
++            close(fd);
++            return false;
++        }
++        FILE * in = fdopen(fd, "rb");
++        if (!in) { close(fd); return false; }
++        XXH128_hash_t wanted{};
++        const bool full = std::fread(&wanted, sizeof(wanted), 1, in) == 1 &&
++                          std::fread(dst, 1, bytes_, in) == bytes_;
++        return std::fclose(in) == 0 && full && XXH128_isEqual(wanted, checksum(dst));
++    }
++
++    bool write(const uint8_t * src) const {
++        if (dir_ < 0) return false;
++        struct stat st;
++        if (!fstatat(dir_, name_, &st, AT_SYMLINK_NOFOLLOW) && !owned(st)) return false;
++        char temp[96];
++        std::snprintf(temp, sizeof(temp), ".%s.%lld.tmp", name_, (long long) getpid());
++        const int fd = openat(dir_, temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
++        if (fd < 0) return false;
++        FILE * out = fdopen(fd, "wb");
++        if (out) {
++            const auto check = checksum(src);
++            const bool full = std::fwrite(&check, sizeof(check), 1, out) == 1 &&
++                              std::fwrite(src, 1, bytes_, out) == bytes_;
++            if (std::fclose(out) == 0 && full && !renameat(dir_, temp, dir_, name_)) return true;
++        } else close(fd);
++        unlinkat(dir_, temp, 0);
++        return false;
++    }
++};
++}
++#endif
+diff --git a/tools/v41/engine/ds41_dspark.cpp b/tools/v41/engine/ds41_dspark.cpp
+index de9108878..7b1fdd616 100644
+--- a/tools/v41/engine/ds41_dspark.cpp
++++ b/tools/v41/engine/ds41_dspark.cpp
+@@ -2,6 +2,9 @@
+ // (DSparkBlock / DSparkAttention / forward_embed / forward_head ~1021-1160, Block ~907-995, MoE / Gate ~792-905).
+ #include "ds41_embd.hpp"
+ #include "ds41_dspark.hpp"
++#include "ds41_sys.hpp"
++#include "ds41_host_room.hpp"
++#include "ds41_draft_cache.hpp"
+ #include "ds41_dspark_gguf.hpp"
+ 
+ #include "ds41_geometry.hpp"
+@@ -21,6 +24,8 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <functional>
++#include <fstream>
+ #include <map>
+ #include <random>
+ #include <thread>
+@@ -89,6 +94,7 @@ struct Ds41DSpark::Impl {
+     double ms = 0;
+ 
+     std::thread stash_th;              ///< STRATA_DSPARK_STASH: the first load's copy to the host (joined before wbuf goes)
++    std::function<void()> deferred_copy;
+     bool counts_saved = false;
+     // STRATA_DSPARK_COUNT: write the 3 lines now.  Called from ~Impl (one-shot mode: destructors run) and from
+     // Ds41DSpark::save_counts() (--serve leaves via std::_Exit, which skips them - the count file was never written there).
+@@ -127,6 +133,26 @@ struct Ds41DSpark::Impl {
+ };
+ 
+ Ds41DSpark::Ds41DSpark() : p_(new Impl) {}
++void Ds41DSpark::stash_before_eviction() {
++    auto & im = *p_;
++    if (!im.deferred_copy) return;
++    // The server owns this instance exclusively, before dsp.reset(). A failed
++    // optional copy leaves the next init on its normal uncached load path.
++    auto copy = std::move(im.deferred_copy);
++    im.deferred_copy = {};
++    const size_t bytes = ggml_backend_buffer_get_size(im.wbuf);
++    try {
++        if (!ds41_sys::optional_host_fits(bytes, 2ull << 30, 1ull << 30)) {
++            std::fprintf(stderr, "serve: no room for the optional DSpark reload copy\n");
++            return;
++        }
++        ggml_backend_synchronize(im.be);
++        copy();
++        std::fprintf(stderr, "serve: DSpark saved %zu bytes before eviction\n", bytes);
++    } catch (const std::bad_alloc &) {
++        std::fprintf(stderr, "serve: DSpark reload copy allocation unavailable\n");
++    }
++}
+ void Ds41DSpark::set_sampling(float temp, uint64_t seed) {
+     Impl & im = *p_;
+     im.samp_t = temp > 0.0f ? temp : 0.0f;
+@@ -254,7 +280,28 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+     for (auto & s : src) {
+         int64_t ne[GGML_MAX_DIMS] = { 1, 1, 1, 1 };
+         for (size_t d = 0; d < s.second->shape.size() && d < GGML_MAX_DIMS; ++d) ne[d] = (int64_t) s.second->shape[d];
+-        if (const int sl = sliced(s.name)) ne[sl == 1 ? 2 : sl == 2 ? 1 : 0] = (int64_t) keep[(size_t) blk_of(s.name)].size();
++        if (const int sl = sliced(s.name)) {
++            // Validate the actual source dimension before any KEEP access,
++            // including gate/bias tensors that bypass requantization.
++            const size_t block = (size_t) blk_of(s.name);
++            const size_t axis = sl == 1 ? 2 : sl == 2 ? 1 : 0;
++            if (block >= keep.size() || axis >= s.second->shape.size() || s.second->shape.size() > GGML_MAX_DIMS) {
++                e = s.second->name + ": invalid DSpark KEEP tensor"; return false;
++            }
++            // The gather copies one contiguous slice per selected index.
++            // A further non-unit dimension would require another gather.
++            for (size_t i = axis + 1; i < s.second->shape.size(); ++i) {
++                if (s.second->shape[i] != 1) {
++                    e = s.second->name + ": unexpected DSpark KEEP dimensions"; return false;
++                }
++            }
++            for (int32_t id : keep[block]) {
++                if (id < 0 || (size_t) id >= s.second->shape[axis]) {
++                    e = s.second->name + ": DSpark expert index out of bounds"; return false;
++                }
++            }
++            ne[axis] = (int64_t) keep[block].size();
++        }
+         const ggml_type ty = s.force_f32 ? GGML_TYPE_F32 :
+                              (xt != GGML_TYPE_COUNT && is_exp(s.name)) ? xt : (ggml_type) s.second->type;
+         if (ty != (ggml_type) s.second->type && ne[0] % ggml_blck_size(ty)) { e = s.second->name + ": row not a multiple of the block"; return false; }
+@@ -264,10 +311,9 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+     }
+     wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, ggml_backend_get_default_buffer_type(be));
+     if (!wbuf) { e = "cannot allocate the DSpark weights on the backend"; return false; }
+-    // STRATA_DSPARK_STASH=1 (llm-server): STRATA_SERVE_DSPARK_EVICT frees the drafter for every long prompt and the
+-    // next open_cache() loads it again - re-reading the 5.7 GB sidecar and converting (3.9 s with the prefault, 8.4 s
+-    // without).  The loaded buffer is kept in host memory (~2.9 GB) once; a re-created drafter with the same sources
+-    // and settings copies it back.  Same bytes as a load.
++    // STRATA_DSPARK_STASH=1: if the server evicts its draft weights for
++    // a large batch, the next open_cache() reuses the saved tensors. With
++    // defer_stash, a server that never evicts them needs no host copy.
+     struct Stash { std::string key; std::vector<uint8_t> bytes; };
+     static Stash stash;
+     const bool use_stash = std::getenv("STRATA_DSPARK_STASH") && std::getenv("STRATA_DSPARK_STASH")[0] == '1';
+@@ -323,6 +369,7 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+         m.find(s.second->name, &sh);
+         ggml_tensor * t = w[s.name];
+         const void * data = m.shard(sh).tensor_data(*s.second);
++        const int32_t * selected = nullptr;
+         std::vector<uint8_t> kept;   // STRATA_DSPARK_KEEP: the kept experts' / gate rows' source bytes, in order
+         if (const int sl = sliced(s.name)) {
+             const ggml_type st = (ggml_type) s.second->type;
+@@ -332,9 +379,16 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+                                         : ggml_type_size(st);                                     // one bias value
+             if (sl == 3 && ggml_blck_size(st) != 1) { e = s.second->name + ": quantized gate bias"; return false; }
+             const auto & k = keep[(size_t) blk_of(s.name)];
+-            kept.resize(k.size() * unit);
+-            for (size_t i = 0; i < k.size(); ++i) std::memcpy(kept.data() + i * unit, (const uint8_t *) data + (size_t) k[i] * unit, unit);
+-            data = kept.data();
++            // Directly gather the source rows in the existing CPU conversion
++            // workers. keep owns the immutable IDs until all workers join.
++            if (sl == 1 && st == GGML_TYPE_MXFP4 && t->type == GGML_TYPE_Q2_K &&
++                s.second->shape.size() == 3 && t->ne[1] > 0 && (size_t) t->ne[2] == k.size()) {
++                selected = k.data();
++            } else {
++                kept.resize(k.size() * unit);
++                for (size_t i = 0; i < k.size(); ++i) std::memcpy(kept.data() + i * unit, (const uint8_t *) data + (size_t) k[i] * unit, unit);
++                data = kept.data();
++            }
+         }
+         if (t->type == (ggml_type) s.second->type) {
+             ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+@@ -345,6 +399,18 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+             const int64_t n0 = t->ne[0], rows = ggml_nrows(t);
+             const size_t srow = ggml_row_size(st, n0), drow = ggml_row_size(t->type, n0);
+             std::vector<uint8_t> out((size_t) rows * drow);
++#ifdef DS41_DRAFT_REQUANT_CACHE
++            // Only KEEP + MXFP4 -> Q2_K sets selected. A short or mismatching
++            // cache entry is overwritten in full by the original workers.
++            ds41_draft_cache::Entry cached(data, selected && m.in_bounds(*s.second, sh) ? selected : nullptr,
++                (size_t) t->ne[2], (size_t) t->ne[1], (size_t) n0, srow, drow, out.size());
++            if (cached.read(out.data())) {
++                ggml_backend_tensor_set(t, out.data(), 0, out.size());
++                wbytes += ggml_nbytes(t);
++                std::fprintf(stderr, "DSpark conversion cache: read %s %zu\n", s.name.c_str(), out.size());
++                continue;
++            }
++#endif
+             const int nth = std::max(1u, std::thread::hardware_concurrency());
+             const int64_t per = (rows + nth - 1) / nth;
+             std::vector<std::thread> th;
+@@ -354,32 +420,44 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+                     std::vector<float> f((size_t) 256 * n0);
+                     for (int64_t r = r0; r < r1; r += 256) {
+                         const int64_t nr = std::min<int64_t>(256, r1 - r);
+-                        for (int64_t k = 0; k < nr; ++k)
+-                            tr->to_float((const uint8_t *) data + (size_t) (r + k) * srow, f.data() + (size_t) k * n0, n0);
++                        for (int64_t k = 0; k < nr; ++k) {
++                            int64_t row = r + k;
++                            if (selected) {
++                                const int64_t height = t->ne[1];
++                                row = (int64_t) selected[row / height] * height + row % height;
++                            }
++                            tr->to_float((const uint8_t *) data + (size_t) row * srow, f.data() + (size_t) k * n0, n0);
++                        }
+                         ggml_quantize_chunk(t->type, f.data(), out.data() + (size_t) r * drow, 0, nr, n0, nullptr);
+                     }
+                 });
+             for (auto & x : th) x.join();
++#ifdef DS41_DRAFT_REQUANT_CACHE
++            if (cached.write(out.data()))
++                std::fprintf(stderr, "DSpark conversion cache: wrote %s %zu\n", s.name.c_str(), out.size());
++#endif
+             ggml_backend_tensor_set(t, out.data(), 0, out.size());
+         }
+         wbytes += ggml_nbytes(t);
+     }
+     if (use_stash && !restored) {
+-        // the first load: keep its bytes for the next re-creation.  On a thread: the 2.9 GB copy into fresh host pages
+-        // took 3.7 s on the first prompt's critical path.  A re-creation only follows this drafter's destruction, which
+-        // joins the thread, so the stash is complete whenever it is read.
++        // A retained drafter never needs a second full set of host weights.
++        // Defer only the copy, not the list of tensors (w may gain a shared
++        // output head below). Both paths finish before wbuf can be freed.
+         std::vector<std::pair<ggml_tensor *, size_t>> ts;
+         for (auto & s : src) {
+             ggml_tensor * t = w[s.name];
+             ts.emplace_back(t, (size_t) ((const uint8_t *) t->data - wbase));
+         }
+         stash.key.clear();
+-        stash_th = std::thread([ts = std::move(ts), skey, wsize]() {
++        auto copy = [ts = std::move(ts), skey, wsize]() {
+             std::vector<uint8_t> b(wsize);
+             for (const auto & x : ts) ggml_backend_tensor_get(x.first, b.data() + x.second, 0, ggml_nbytes(x.first));
+             stash.bytes = std::move(b);
+             stash.key = skey;
+-        });
++        };
++        if (cfg.defer_stash) deferred_copy = std::move(copy);
++        else stash_th = std::thread(std::move(copy));
+     }
+     if (cfg.shared_head) {
+         const ggml_tensor * h = cfg.shared_head;
+diff --git a/tools/v41/engine/ds41_dspark.hpp b/tools/v41/engine/ds41_dspark.hpp
+index e9bc003c0..a1116d993 100644
+--- a/tools/v41/engine/ds41_dspark.hpp
++++ b/tools/v41/engine/ds41_dspark.hpp
+@@ -37,6 +37,7 @@ struct Ds41DSparkConfig {
+     const uint8_t * shared_embd = nullptr;
+     int cuda_device = -1;   ///< CUDA ordinal for cudaSetDevice around graph compute (layer-split head GPU)
+     bool restore_device = false;   ///< put the caller's current device back after a step (the drafter on its own card)
++    bool defer_stash = false;       ///< server prepares its reload copy only on a real eviction
+ };
+ 
+ class Ds41DSpark {
+@@ -61,6 +62,8 @@ public:
+     /// Forget the window (a new conversation / a rewind past it).
+     void reset();
+     double last_ms() const;             ///< wall time of the last step's graph
++    /// When defer_stash is set, call once before dropping a live drafter for a prompt.
++    void stash_before_eviction();
+     size_t weight_bytes() const;        ///< device bytes of the stack's weights
+     /// STRATA_DSPARK_COUNT=<file>: write the per-block expert pick counts now (idempotent). The engine's --serve path
+     /// calls this before std::_Exit - the destructor never runs there, so the count file was never written in serve mode.
+diff --git a/tools/v41/engine/ds41_host_room.hpp b/tools/v41/engine/ds41_host_room.hpp
+new file mode 100644
+index 000000000..fa4e25975
+--- /dev/null
++++ b/tools/v41/engine/ds41_host_room.hpp
+@@ -0,0 +1,71 @@
++// Headroom for optional host allocations in the DS4.1 server.
++#pragma once
++#include "ds41_sys.hpp"
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <string>
++#ifdef __linux__
++#include <cerrno>
++#include <unistd.h>
++#endif
++
++namespace ds41_sys {
++// MemAvailable can overstate usable RAM in a unit with MemoryMax. Check each
++// visible v2 ceiling, crediting only clean inactive file cache. These
++// readings are estimates, not a reservation against another process.
++inline bool optional_host_fits(uint64_t bytes, uint64_t host_margin, uint64_t unit_margin) noexcept try {
++    const uint64_t avail = ds41_sys::mem_available_bytes();
++    if (avail < bytes || avail - bytes < host_margin) return false;
++#ifdef __linux__
++    std::ifstream groups("/proc/self/cgroup");
++    if (!groups) return false;
++    std::string line;
++    while (std::getline(groups, line)) {
++        if (line.compare(0, 4, "0::/") != 0) continue;
++        std::string sub = line.substr(3);
++        if (sub.find("/../") != std::string::npos || (sub.size() >= 3 && sub.compare(sub.size()-3, 3, "/..") == 0)) return false;
++        while (!sub.empty()) {
++            const bool root = sub == "/";
++            const std::string base = "/sys/fs/cgroup" + (root ? std::string{} : sub) + "/";
++            if (root) {
++                // A cgroup namespace can expose a limited subtree as "/".
++                // A native v2 hierarchy has no memory.max at its real root.
++                if (::access((base + "memory.max").c_str(), F_OK) != 0) {
++                    if (errno == ENOENT) break;
++                    return false;
++                }
++                sub.clear();
++            } else {
++                sub.resize(std::max<size_t>(1, sub.rfind('/')));
++            }
++            std::string cap;
++            if (!(std::ifstream(base + "memory.max") >> cap)) return false;
++            if (cap == "max") continue;
++            char * end = nullptr;
++            const uint64_t limit = std::strtoull(cap.c_str(), &end, 10);
++            uint64_t used = 0;
++            if (!limit || *end || !(std::ifstream(base + "memory.current") >> used)) return false;
++            std::ifstream stats(base + "memory.stat");
++            uint64_t n, inactive = 0, dirty = 0, writeback = 0;
++            std::string k;
++            while (stats >> k >> n) {
++                if (k == "inactive_file") inactive = n;
++                if (k == "file_dirty") dirty = n;
++                if (k == "file_writeback") writeback = n;
++            }
++            if (inactive > dirty && inactive - dirty > writeback)
++                used -= std::min(used, inactive - dirty - writeback);
++            if (used > limit || limit - used < bytes || limit - used - bytes < unit_margin) return false;
++        }
++        break;
++    }
++#else
++    (void) unit_margin;
++#endif
++    return true;
++} catch (...) {
++    return false;
++}
++} // namespace ds41_sys
+-- 
+2.53.0
+

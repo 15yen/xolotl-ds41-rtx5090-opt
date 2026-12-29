@@ -1,7 +1,8 @@
-From 5eec1b22c9154dc6517dccc5e405892f4f4619c1 Mon Sep 17 00:00:00 2001
+From a29d1fb862ecb79fd92f2e2d12c3e35a9d4fb318 Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Mon, 28 Dec 2026 10:20:32 +0900
-Subject: [PATCH 8/9] Opt v5 speedups for DS4.1 prefill and multi-token decode
+Subject: [PATCH 08/12] Opt v5 speedups for DS4.1 prefill and multi-token
+ decode
 
 ---
  .../kernels/detail/decode_rows_sum_multi.hpp  |   9 +
@@ -1363,7 +1364,7 @@ index 54a3b3993..6d4d98838 100644
      int64_t cols_ = 0, dim_ = 0;
      // the Q6_K tables (qtype_ 14) from a GGUF's per_layer_token_embd.weight (Unsloth / llama.cpp #30817's layout)
 diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
-index abfcc09f4..c6a5de464 100644
+index 4ef4a05a4..81250a83a 100644
 --- a/tools/v41/engine/ds41_generate.cpp
 +++ b/tools/v41/engine/ds41_generate.cpp
 @@ -1377,6 +1377,10 @@ int main(int argc, char ** argv) {
@@ -1515,8 +1516,8 @@ index abfcc09f4..c6a5de464 100644
 +                        cost_pol.begin_window(fast_window, refeed, rq_pass == 0);
                          // DSpark's own width first (its drafts' confidences through the learned acceptance curve), then
                          // the copy against it: both are capped by the cuts above - the policy only narrows them.
-                         strata::spec::DraftPolicy::ChainState st;
-@@ -4708,9 +4780,15 @@ int main(int argc, char ** argv) {
+                         cost_pol.set_context(P + 1);   // the context band this round's costs are read from and learned into
+@@ -4709,9 +4781,15 @@ int main(int argc, char ** argv) {
                      vt.push_back(t);
                      for (int i = 0; i < k; ++i) vt.push_back(dr[i]);
                      const int r0 = refeed ? 1 : 0, p0 = refeed ? P : P + 1;
@@ -1532,7 +1533,7 @@ index abfcc09f4..c6a5de464 100644
                      int acc = 0, tn = -1;
                      Q36Grammar trial = grammar;
                      int grammar_status = 1;
-@@ -4788,7 +4866,15 @@ int main(int argc, char ** argv) {
+@@ -4789,7 +4867,15 @@ int main(int argc, char ** argv) {
                      }
                      sq_ms[0] += tq1 - tq0; sq_ms[1] += tq2 - tq1; sq_ms[2] += now_ms() - tq2;
                      if (cost_window_on) {   // the round's cost (verify + sample + the DSpark step), as draft_policy.hpp prices it

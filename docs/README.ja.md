@@ -1,12 +1,29 @@
-# Xolotl Opt v5 — RTX 5090 での DeepSeek-V4.1 推論
+# Xolotl Opt v6 — RTX 5090 での DeepSeek-V4.1 推論
 
 [English](../README.md) · [モード選択と品質](#fast-と-exact-の選び方) · [必要な機材](#必要な機材とメモリ配分) · [パッチ適用と起動](#パッチ適用と再現手順)
 
 **DeepSeek-V4.1-Flash-1214**（763B MoE）のテキスト推論を RTX 5090 32 GB 1枚、Ryzen 7 9700X、DDR5 96 GB、NVMe 2台で動かすためのパッチと設定例です。
 
-## Opt v4 から更新すると何が速くなるか
+## Opt v6 の変更点
 
-### 標準ベンチマーク
+GPU 上の Expert を再利用し、読み込みと転送を並行させることで、長い入力や追記の待ち時間を短縮します。GSQ-RCO IQ2_XXS と default・fast・exact のモデル名は従来どおりです。
+
+**標準構成の SSD 使用量は v5 比で約 15.1 GiB 増えます。** 内訳はミラー拡張分が約 13.15 GiB、DSpark キャッシュが約 1.95 GiB です。RAM への追加保持は任意で、既定では無効です。v5 からの更新時は既存の Primary を残し、[ミラーを新しいパスに再生成](#モデルと-expert-blob-の準備)してください。
+
+### 標準設定での Prefill 性能（fast）
+
+初回は再利用なしの **98,304 トークンを 5,276.4 tok/s** で処理し、128 トークンを生成しました。その後、同じ会話に3回追記しました。両版とも LoRA 1.0、Vision 待機、思考なしの Greedy 生成です。
+
+| 新規入力 | 再利用トークン | v5（tok/s） | v6（tok/s） | 速度向上率 |
+|---|---:|---:|---:|---:|
+| 98,304 | 0 | 3,770.3 | 5,276.4 | +39.9% |
+| +1,024 | 98,304 | 327.9 | 359.6 | +9.7% |
+| +6,144 | 99,328 | 860.8 | 1,143.3 | +32.8% |
+| +35 | 105,472 | 29.6 | 32.0 | +8.2% |
+
+比較元の v5 は上流更新後のローカルビルドで、3回の測定の中央値です。v6 は単一ミラー、DSpark キャッシュ再利用、RAM 追加保持なしで1回測定しました。向上率は丸め前の Prefill 時間から算出しています。後述の 96,092 トークンの試験は入力が異なり、生成は1トークンです。
+
+### 従来の標準ベンチマーク（Opt v4 → v5）
 
 公開版 Opt v5 の fast では、思考ありの生成速度が **93.44 → 106.78 tok/s（+14.3%）**、新規 32K の入力処理速度が **2,633.2 → 3,307.1 tok/s（+25.6%）** に向上しました。
 
@@ -25,7 +42,7 @@
 
 別試験の新規 96,092 トークン（1トークン出力）では、公開版 v5 の fast で Prefill が **4,016.9 tok/s** に達しました。
 
-### 長い会話の読み込みと追記
+### 長い会話の読み込みと追記（Opt v4 → v5）
 
 96K の会話では fast、exact ともに最初の応答が **約8秒** 早まりました。履歴を再利用した後続3要求の合計時間は **fast で 3.75 秒、exact で 3.22 秒** 短くなりました。
 
@@ -57,8 +74,13 @@
 
 - **`-fast`** は調査やコード編集を繰り返すときの第一候補です。VRAM 上の Expert に 0.5 を加点し、ファイルから読む Expert を 0.3 減点して転送待ちを減らします。
 - **`-exact`** は常駐先による選択の偏りを避けたいときに使います。両バイアスは 0 です。KV の FP4、Attention 出力の FP8、Dense 重みの q6_K は両モード共通です。
+- **default** は接尾辞なしのモデル名です。設定例では VRAM に 1.0 を加点し、ファイルから読む Expert を 0.6 減点します。
 
 ### 固定入力での数値精度
+
+DSpark を無効にした固定 CLI 比較では、v6 エンジンと v5 の同一モード間で全 3,476 行の全語彙 FP32 logits がバイト単位で一致しました。採点対象 3,475 位置での PPL は **fast 2.632181、exact 2.612507**。fast と exact の Top-1 一致率は 3,256 / 3,475（93.70%）です。通常の長い会話では DSpark の草稿長や生成結果に揺れがあります。
+
+追加 RAM 保持を有効にし、同じ Expert 集合をミラー2ファイルに分けた fast の別試験では、コード課題5問で 32/32 テストに合格しました。日英の保守課題も5問すべてに合格し、うち1問は再編集を要しました。以下は従来のベンチマークです。
 
 [公開コーパス](../benchmarks/scripts/ppl_corpus/eval_mixed.i32)の 3,475 位置で、fast の PPL は両版とも **同じ版の exact 比で +0.75%** でした。Opt v4 と公開版 Opt v5 を同じモード同士で比べると、全 3,476 行で全語彙の FP32 logits が一致しました。
 
@@ -107,14 +129,18 @@ fast の PPL は5分野すべてで上昇し、exact も英語では上昇しま
 |---|---|---|
 | RTX 5090 の VRAM | 高頻度の Expert、Dense 重み、KV キャッシュ、CUDA グラフ | 32 GB。Vision は待機中に GPU メモリを解放 |
 | DDR5 の固定メモリ | VRAM から退避可能な Expert と次に使用頻度の高い Expert | 物理 96 GB のうち、Vision 待機構成は `--arena-gib 72.5` |
-| NVMe 2台 | 主系から全 Expert、ミラーから低頻度 Expert を並行読み込み | 主系 Gen4 は最大 135 GiB、ミラー Gen3 は最大 65 GiB。モデル保存領域は別途必要 |
+| NVMe 2台 | 主系から全 Expert、ミラーから順位の上位・下位を並行読み込み | 主系 Gen4 は上限 135 GiB、ミラー Gen3 は約 78.15 GiB。別途 DSpark キャッシュ約 1.95 GiB とモデル保存領域が必要 |
 
-**メモリの余裕は小さめです。** 空き VRAM の最小値は公開時の 96K 試験で 824 MiB、標準試験を含む一連の測定で 708 MiB でした。公開時のエンジンは cgroup 内で最大 87.975 GiB を使用しました（上限 89 GiB、swap 無効）。瞬間的な空きの減少や他の GPU 利用にもご注意ください。
+**RAM への追加保持（任意）**　繰り返し読み込む Expert を RAM に残すには、設定 JSON の `env` に `"STRATA_SEED_HOST_MIB": "3584"` を追加して再起動します。既存の上限内で最大 3.5 GiB を使い、ホストまたは cgroup の空きが不足すると確保を見送ります。Vision 用の余裕を優先する場合は未設定のままにしてください。
+
+**`STRATA_SEED_HOST_MIB=3584` を指定した別測定**では、同じ Expert を2ファイルに分けたミラーを使用しました。fast は 32K / 96K / 192K で順に 4,084.5 / 5,432.7 / 5,730.9 tok/s、96K exact は 5,576.3 tok/s です。96K fast は3回の中央値で、うち1回はメモリ保護により追加保持を見送りました。ほかは各1回です。ミラー構成も異なるため、標準設定との差には RAM 以外の要因も含まれます。
+
+**メモリの余裕は小さめです。** 上記の v6 標準設定での 96K セッションでは、エンジンの cgroup 使用量は最大 86.85 GiB でした。v5 の空き VRAM の最小値は公開時の 96K 試験で 824 MiB、標準試験を含む一連の測定で 708 MiB でした。v5 公開時のエンジンは cgroup 内で最大 87.975 GiB を使用しました（上限 89 GiB、swap 無効）。瞬間的な空きの減少や他の GPU 利用にもご注意ください。
 
 ### 3階層での転送とキャッシュ
 
 - `STRATA_ARENA_SKIP_HEAD=1650` で VRAM に常駐する上位 1,650 個だけを RAM への重複配置から外します。退避可能な末尾は RAM に残すため、会話の切り替えでキャッシュを再拡張するときに NVMe の再読み込みを減らせます。
-- 低頻度の Expert は 4 KiB 境界の `O_DIRECT` で読みます。主系に全 15,360 個、ミラーに低頻度の 8,046 個を置き、帯域に応じて転送を分けます。実際の VRAM 常駐数は空き容量とモデル構成で変わります。
+- ファイルからの読み込みには 4 KiB 境界の `O_DIRECT` で読みます。主系に全 15,360 個、単一ミラーに同梱順位表の下位 8,046 個と上位 1,650 個の計 9,696 個を置きます。GPU キャッシュの再配置で上位の Expert が必要になったときにも、2台の帯域を活用できます。実際の VRAM 常駐数は空き容量とモデル構成で変わります。
 - DSpark は草稿用の Expert を3層それぞれ 80、56、44 個保持します。[同梱の選択回数](../artifacts/README.md)に対するカバー率は順に 98.22%、99.34%、100% です。fast は処理時間の実測値を使い、一度に検証する草稿の長さを調整します。
 
 ### 数値精度と再現性
@@ -125,7 +151,7 @@ fast の PPL は5分野すべてで上昇し、exact も英語では上昇しま
 
 ## 機能別パッチとディレクトリ構成
 
-[patches/](../patches/) の本体9件と llama.cpp の全差分を一括適用します。v4 を使っていた場合も、上流の新しい作業ツリーから始めてください。
+[patches/](../patches/) の本体12件と llama.cpp の全差分を一括適用します。v5 から更新する場合も、上流の新しい作業ツリーから始めてください。
 
 | 本体 | 処理 | 主な変更 |
 |---|---|---|
@@ -138,6 +164,9 @@ fast の PPL は5分野すべてで上昇し、exact も英語では上昇しま
 | 0007 | LoRA | `engram_kv` を含む全82射影への FP32 LoRA、独立した Engram の読み込み |
 | 0008 | 長文と複数トークン処理 | Expert 転送と演算、Attention と予測の並行処理、少数行向け CUDA 処理、fast のコスト学習 |
 | 0009 | エラー復旧 | Attention または Tier の失敗時に先読み転送を待ち、古い Expert 情報が次の要求に残るのを防止 |
+| 0010 | Prefill | 量子化 Expert の演算をまとめ、Dense と Engram の処理を効率化 |
+| 0011 | DSpark | 変換済みの草稿モデルの重みをローカルに保存し、メモリの余裕を確認 |
+| 0012 | Expert 転送 | GPU 内でデータを再利用し、キャッシュの再配置とファイル読み込みを並列化。任意の RAM 追加保持にも対応 |
 
 [configs/](../configs/) にビルド・Blob 作成・起動スクリプトと設定例、[artifacts/](../artifacts/) に重みを含まないルーティング用データ、[benchmarks/](../benchmarks/) に測定ツール、公開コーパス、保存結果があります。
 
@@ -162,7 +191,7 @@ fast の PPL は5分野すべてで上昇し、exact も英語では上昇しま
 
 ### 新規導入
 
-Linux、Bash、Git（`git am` 用の名前とメールアドレスを設定済み）、Python 3.10 以上と venv・pip、C++ コンパイラ、CMake、Ninja、`sm_120a` 対応の CUDA Toolkit を用意します。ランチャーは systemd のユーザーセッション、API 確認例は curl を使います。
+Linux、Bash、Git（`git am` 用の名前とメールアドレスを設定済み）、Python 3.10 以上と venv・pip、C++ コンパイラ、CMake、Ninja、`sm_120a` 対応の CUDA Toolkit を用意します。ランチャーは systemd のユーザーセッション、Vision の準備と API 確認例は curl を使います。
 
 作業用ディレクトリで次のコマンドを実行します。旧パッチを適用済みの環境はそのまま残し、上流2件を新しく clone して指定コミットから直接導入してください。以降の作業場所は Opt リポジトリ直下です。
 
@@ -172,29 +201,29 @@ Linux、Bash、Git（`git am` 用の名前とメールアドレスを設定済�
 git clone --branch main https://github.com/15yen/xolotl-ds41-rtx5090-opt.git
 cd xolotl-ds41-rtx5090-opt
 git clone https://github.com/Indras-Mirror/Xolotl.git Xolotl
-git -C Xolotl switch -c opt/rtx5090 ae7d6c8555740510bd9658f436b96a2f02291b80
+git -C Xolotl switch -c opt/rtx5090 9325d07c0442c4478e37bdb08be7552303f2bdc3
 git clone https://github.com/ggml-org/llama.cpp.git Xolotl/third_party/llama.cpp
 git -C Xolotl/third_party/llama.cpp checkout 6050b467c07a95c7b87debd4ddac2f8ba8d9b807
+python3 -m venv Xolotl/.venv
+Xolotl/.venv/bin/python -m pip install -r Xolotl/requirements-build.txt -r Xolotl/requirements.txt
 ./patches/apply-patches.sh --strict-base --check --with-llama-cpp Xolotl &&
   ./patches/apply-patches.sh --strict-base --with-llama-cpp Xolotl &&
   ./configs/build-rtx5090.sh Xolotl
 ```
 
-[apply-patches.sh](../patches/apply-patches.sh) は両方の基点と SHA-256 を検査し、一時作業ツリーでの試行を経て本体9件を番号順に一括適用します。llama.cpp の全差分は上流 ggml の変更を含み、入れ子の作業ツリーに適用されます。上流のパッチ適用ヘルパーは実行しません。ビルド後の実行ファイルは `Xolotl/build-xolotl/ds41_generate` です。
+[適用スクリプト](../patches/apply-patches.sh)は両方の上流リビジョンとパッチの SHA-256 を検査してから順に適用します。上流 ggml の変更も含むため、上流のパッチ適用ヘルパーは実行しません。ビルド後の実行ファイルは `Xolotl/build-xolotl/ds41_generate` です。
 
-再ビルドにも[同梱スクリプト](../configs/build-rtx5090.sh)を使います。llama.cpp の追跡ファイルと追加7件を照合してから `STRATA_GGML_ALLOW_UNPATCHED` を有効にします。後続の変更で上流 ggml パッチを逆適用できないため、CMake の警告は想定内です。
-
-[CUDA 検査](../configs/cuda-sources.bash)では Git の無視設定にかかわらず、CMake が拾う余分なファイルを表示して停止します。対象は `ggml/src/ggml-cuda/` 直下の `*.cu` と `*.cuh`、その `template-instances/` 内の `fattn-tile*.cu`、`fattn-mma*.cu`、`mmq*.cu`、`mmf*.cu`、および Xolotl の `third_party/exllamav3/coop/quant/comp_units/exl3_moe_coop_inst_*.cu` です。該当ファイルは対象外に移して再試行してください。無関係なメモ、ログ、重みはそのまま残せます。
+再ビルドにも[同梱スクリプト](../configs/build-rtx5090.sh)を使います。ソースの検査に合格した後に出る上流パッチ関連の CMake 警告は想定内です。[CUDA 検査](../configs/cuda-sources.bash)で余分なファイルが報告されたら、表示されたファイルをビルド対象のディレクトリ外に移して再実行してください。
 
 ### モデルと Expert Blob の準備
 
 ISTA-DASLab の GSQ-RCO IQ2_XXS 全5分割、IQ4_NL Engram、DSpark、Uncensored LoRA、待機用 BF16 Vision プロジェクターを別途用意し、[設定例](../configs/config-ista-1214-vision-lora.example.json)のファイル名に合わせてください。測定時は LoRA 係数 1.0、Vision 待機状態でテキスト要求を使用しました。
 
-モデルのディレクトリと出力先2か所を実際の絶対パスに置き換えます。出力先には別々のドライブ上の書き込み可能な既存ディレクトリを指定し、重みのほかにそれぞれ最大 135 GiB、65 GiB の空きを確保します。スクリプトが[ルーティング用データ](../artifacts/README.md)をコピーし、両 Blob を作成して元の GGUF と照合します。
+モデルのディレクトリと出力先2か所を実際の絶対パスに置き換えます。出力先には別々のドライブ上の書き込み可能な既存ディレクトリを指定し、主系に 135 GiB、ミラー側に 79 GiB の空きを確保します。別途、上記モデル一式に約 242 GiB、`Xolotl/local/dspark-cache` に約 1.95 GiB、ビルドやその他のキャッシュにも空きが必要です。DSpark の初回利用時に専用キャッシュを自動生成し、次回以降は一致する変換済み重みを再利用します。モデルの重みを含むため、キャッシュはローカルで管理してください。
+
+**v5 のミラーは再生成が必要です。** 同じモデルと順位表の既存 Primary を指定し、ミラーには未使用のパスを指定してください。Primary は既存なら検査し、なければ生成します。[同梱順位表](../artifacts/README.md)から約 78.15 GiB のミラー1本を直接生成し、両方の索引を確認して元の GGUF と照合します。容量上限を増やすだけでは収録対象が変わります。旧ミラーは削除しないため、併存中は新旧両方の容量が必要です。
 
 ```bash
-python3 -m venv Xolotl/.venv
-Xolotl/.venv/bin/python -m pip install -r Xolotl/requirements.txt
 export MODEL_DIR=/path/to/model
 MODEL="$MODEL_DIR/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf"
 Xolotl/.venv/bin/python Xolotl/tools/strata_tokenizer.py --gguf "$MODEL" --out Xolotl/local
@@ -205,6 +234,26 @@ Xolotl/.venv/bin/python Xolotl/tools/strata_tokenizer.py --gguf "$MODEL" --out X
 ```
 
 ### ローカル設定と起動
+
+どちらの設定例でも、テキスト利用時に Vision エンコーダーを待機させます。検証に使った CUDA 版 PyTorch と DeepSeek の参照実装2ファイルを用意します。1214 の重みに対して、エンコーダーのコードは下記の 1017 版を使用します。両ファイルのハッシュが一致してから起動してください。
+
+```bash
+Xolotl/.venv/bin/python -m pip install 'torch==2.14.1+cu130' \
+  --index-url https://download.pytorch.org/whl/cu130
+(
+  set -e
+  mkdir -p Xolotl/local/vision-reference
+  cd Xolotl/local/vision-reference
+  rev=1bae0e1088993b9b82de08f59de5be5a34e42170
+  for f in vision.py image_processor.py; do
+    curl -fsSL "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/resolve/$rev/inference/$f" -o "$f"
+  done
+  sha256sum -c <<'HASHES'
+5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c  vision.py
+482759e3bcc4e9bb5ee582b244cc563f5d0e163d8b48dda91ebb7106e62f9272  image_processor.py
+HASHES
+)
+```
 
 ```bash
 mkdir -p Xolotl/local/logs

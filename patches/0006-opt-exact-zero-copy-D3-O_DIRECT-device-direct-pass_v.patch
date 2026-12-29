@@ -1,7 +1,7 @@
-From 3311146e622d588a5ffa4e64aa6fccf414797283 Mon Sep 17 00:00:00 2001
+From d2a886c628e180d137efa73d561a01cc41cd7a73 Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Thu, 24 Dec 2026 07:32:39 +0900
-Subject: [PATCH 6/9] opt(exact): zero-copy D3 O_DIRECT, device-direct pass_v
+Subject: [PATCH 06/12] opt(exact): zero-copy D3 O_DIRECT, device-direct pass_v
  o_fn, 3-tier arena_victim, and subadditive DraftPolicy
 
 ---
@@ -166,7 +166,7 @@ index 15e0550c1..ae4cce239 100644
      return true;
  }
 diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
-index 1c58e7b20..abfcc09f4 100644
+index 59efd24b8..4ef4a05a4 100644
 --- a/tools/v41/engine/ds41_generate.cpp
 +++ b/tools/v41/engine/ds41_generate.cpp
 @@ -1409,7 +1409,9 @@ int main(int argc, char ** argv) {

@@ -1,7 +1,7 @@
-From 674ee17799dbaef2ea520c3de6e4abb0df6cfeee Mon Sep 17 00:00:00 2001
+From a5d31f9eaa7c0958a5349ab4426cf9ac109b0e13 Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Sat, 19 Dec 2026 19:56:52 +0900
-Subject: [PATCH 5/9] opt(decode): fast async DSpark, zero-sync pass_v taps,
+Subject: [PATCH 05/12] opt(decode): fast async DSpark, zero-sync pass_v taps,
  cached logits, and per-regime DraftPolicy
 
 - STRATA_DSPARK_FAST=1: per-(k,mode) gallocr + CUDA Graph uid, single-sync async pinned I/O, shared_embd
@@ -461,7 +461,7 @@ index 8914cfc66..e9bc003c0 100644
      bool restore_device = false;   ///< put the caller's current device back after a step (the drafter on its own card)
  };
 diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
-index 33dae0393..1c58e7b20 100644
+index d542fcc75..59efd24b8 100644
 --- a/tools/v41/engine/ds41_generate.cpp
 +++ b/tools/v41/engine/ds41_generate.cpp
 @@ -1376,6 +1376,7 @@ int main(int argc, char ** argv) {
@@ -544,7 +544,7 @@ index 33dae0393..1c58e7b20 100644
 +                        cost_pol.set_context(P + 1);
                          // DSpark's own width first (its drafts' confidences through the learned acceptance curve), then
                          // the copy against it: both are capped by the cuts above - the policy only narrows them.
-                         strata::spec::DraftPolicy::ChainState st;
+                         cost_pol.set_context(P + 1);   // the context band this round's costs are read from and learned into
 -- 
 2.53.0
 

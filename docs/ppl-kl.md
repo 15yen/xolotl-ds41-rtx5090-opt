@@ -1,4 +1,4 @@
-# Opt v5 · PPL / KL
+# Opt v6 · PPL / KL
 
 [English setup](../README.md) · [日本語の導入手順](README.ja.md) · [Fixed-input results](../README.md#fixed-input-accuracy) · [測定結果](README.ja.md#固定入力での数値精度)
 
@@ -32,7 +32,7 @@ The launcher uses dense q6_K and 0.85 GiB regrowth headroom. Empty `STRATA_SERVE
   export STRATA_BLOB_MIRROR=/mirror/nvme/xolotl-opt-ista-1214.experts.mirror
   export CUDA_VISIBLE_DEVICES=0 STRATA_SERVE_DSPARK=''
   export STRATA_BUILD_DIR="$PWD/Xolotl/build-xolotl"
-  out=$(mktemp -d "$PWD/opt-v5-ppl.XXXXXX")
+  out=$(mktemp -d "$PWD/opt-ppl.XXXXXX")
   for mode in fast exact; do
     case "$mode" in
       fast)  bias=0.5; penalty=0.3 ;;

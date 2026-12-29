@@ -18,7 +18,7 @@ if [[ "$CUR_PIN" != "$LLAMA_PIN" ]]; then
   echo "Warning: third_party/llama.cpp HEAD is $CUR_PIN (tested pin: $LLAMA_PIN)" >&2
 fi
 
-# Opt v5 edits upstream patch context, so the upstream reverse-apply
+# The cumulative patch changes upstream context, so the upstream reverse-apply
 # test fails even for a complete checkout. Check CUDA globs in both trees
 # and verify the llama.cpp tree before allowing that CMake override.
 llama_tree() (
@@ -37,8 +37,8 @@ llama_tree() (
 )
 tree=$(llama_tree)
 case "$tree" in
-  17ab8b578983355c3ad2364648a77fafc7dd2004) override=ON ;;
-  d4f6424453e75c49e092fabe50e7c0c2bf9a9b39) override=OFF ;; # v4 rollback
+  6f282af68c1ffdcb1ae0a530c1347e86a1d4866b) override=ON ;;
+  d4f6424453e75c49e092fabe50e7c0c2bf9a9b39) override=OFF ;; # Original upstream patch set
   *) echo "Error: unexpected llama.cpp source tree $tree. Check both patches." >&2; exit 1 ;;
 esac
 echo "Verified llama.cpp tree $tree (STRATA_GGML_ALLOW_UNPATCHED=$override)"

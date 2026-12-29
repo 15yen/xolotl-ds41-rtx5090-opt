@@ -1,6 +1,6 @@
 base_repo: https://github.com/ggml-org/llama.cpp.git
 base_commit: 6050b467c07a95c7b87debd4ddac2f8ba8d9b807
 cumulative_patch: patches/llama.cpp-6050b467-full.patch
-sha256: a90f592d543271e6aa002669441e9ab905594e99f95b78311fd11670140a9f6b
-patched_tree: 17ab8b578983355c3ad2364648a77fafc7dd2004
+sha256: b5d6fb78e6084c8179ba7234f3bdd9a0c8cb8ee3c55ff829bb34b097e16d83bf
+patched_tree: 6f282af68c1ffdcb1ae0a530c1347e86a1d4866b
 apply_from_distribution_root: ./patches/apply-patches.sh --strict-base --with-llama-cpp Xolotl

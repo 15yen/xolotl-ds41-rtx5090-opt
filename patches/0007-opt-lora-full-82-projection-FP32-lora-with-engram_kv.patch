@@ -1,8 +1,8 @@
-From cb628acf77a9b1a4cc693d1c470628bc205e8cbe Mon Sep 17 00:00:00 2001
+From 15f62e1ed47680d6621f806034d2c89235633245 Mon Sep 17 00:00:00 2001
 From: xolotl-opt <xolotl-opt@localhost>
 Date: Thu, 24 Dec 2026 11:30:39 +0900
-Subject: [PATCH 7/9] opt(lora): full 82-projection FP32 --lora with engram_kv,
- SHEXP_GLU fusion, and standalone Engram GGUF support
+Subject: [PATCH 07/12] opt(lora): full 82-projection FP32 --lora with
+ engram_kv, SHEXP_GLU fusion, and standalone Engram GGUF support
 
 ---
  tools/v41/engine/ds41_dense.cpp    | 63 +++++++++++++++++++++---------

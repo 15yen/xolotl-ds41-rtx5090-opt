@@ -1,0 +1,887 @@
+From a54b6f4bfb4e0b94076bf991de13eee630958f04 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Tue, 29 Dec 2026 23:38:58 +0900
+Subject: [PATCH 10/12] opt(prefill): improve MMQ, dense and Engram paths
+
+---
+ include/strata/prefill/mmq_short_rows.hpp |   1 +
+ include/strata/prefill/moe_mmq.hpp        |   3 +
+ src/prefill/moe_mmq.cu                    | 208 +++++++++++++++++++-
+ tools/v41/engine/ds41_dense.cpp           | 227 +++++++++++++++++-----
+ tools/v41/engine/ds41_engram.cpp          |  82 ++++++--
+ 5 files changed, 448 insertions(+), 73 deletions(-)
+
+diff --git a/include/strata/prefill/mmq_short_rows.hpp b/include/strata/prefill/mmq_short_rows.hpp
+index 4ace0d028..2b3fed115 100644
+--- a/include/strata/prefill/mmq_short_rows.hpp
++++ b/include/strata/prefill/mmq_short_rows.hpp
+@@ -9,6 +9,7 @@ struct ShortRows {
+     const Product* product;
+     const int32_t* host;
+     const ShortRows* previous;
++    bool compact = false;
+     ShortRows(const Product& p, const int32_t* bounds) noexcept;
+     ~ShortRows() noexcept;
+     ShortRows(const ShortRows&) = delete;
+diff --git a/include/strata/prefill/moe_mmq.hpp b/include/strata/prefill/moe_mmq.hpp
+index 911689351..c90e0a1ac 100644
+--- a/include/strata/prefill/moe_mmq.hpp
++++ b/include/strata/prefill/moe_mmq.hpp
+@@ -148,6 +148,9 @@ void swiglu_clamp(const float* gu, float* h, int64_t rows, int64_t n_ff, bool in
+ /// STRATA_EXPERIMENTAL_SM60 build.
+ bool swiglu_quant_ok(int ggml_type);
+ void swiglu_quant(const float* gu, void* hq, int64_t rows, bool interleaved, void* stream);
++
++/// Split gate/up rows, finite clamp. Returns false when the original two calls are required.
++bool try_swiglu_clamp_d4(const float* gu, void* hq, int64_t rows, int64_t width, int t, float limit, void* stream);
+ /// swiglu of an NVFP4 group's gate/up rows (split halves) with scale_gu_rows' scales applied as they are read.
+ void swiglu_scaled(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n,
+                    const float* tails, int64_t row0, void* stream);
+diff --git a/src/prefill/moe_mmq.cu b/src/prefill/moe_mmq.cu
+index 1cc02cd9e..6d6e3472b 100644
+--- a/src/prefill/moe_mmq.cu
++++ b/src/prefill/moe_mmq.cu
+@@ -174,14 +174,15 @@ __global__ void swiglu_clamp_kernel(const float* __restrict__ gu, float* __restr
+     const float u = fminf(fmaxf(interleaved ? row[2 * k + 1] : row[n_ff + k], -lim), lim);
+     h[i] = g / (1.0f + __expf(-g)) * u;
+ }
+-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+-// swiglu_kernel (n_ff 640), then quantize_mmq_q8_1<D4>'s rows of its output, in one pass: a block per row (128
+-// threads, 4 values each, blockIdx.y the row's 512-value half), H never stored.  Each value is swiglu_kernel's
+-// expression and each 32-value block quantize_mmq_q8_1's (the same unit and flags: the same bits).
+-template <bool IL>
++#if !defined(__HIPCC__) && (defined(STRATA_EXPERIMENTAL_SM60) || defined(STRATA_MMQ_IQ1M))
++// SwiGLU followed by the same D4 quantization as quantize_mmq_q8_1.
++// Each thread consumes four adjacent outputs. The padding to 512 is
++// quantized as zero just like the separate quantizer.
++template <bool IL, int NFF = 640, bool clamp = false>
+ __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restrict__ gu, block_q8_1_mmq* __restrict__ y,
+-                                                           int64_t rows) {
+-    constexpr int64_t n_ff = 640, ne0 = 1024;   // the padded row: pad512(640)
++                                                           int64_t rows, float limit) {
++    static_assert(NFF % 4 == 0);
++    constexpr int64_t n_ff = NFF, ne0 = (NFF+511)/512*512;
+     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+     if (i0 >= ne0) return;
+     const int64_t r = blockIdx.x;
+@@ -197,6 +198,16 @@ __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restri
+             g4 = *reinterpret_cast<const float4*>(row + i0);
+             u4 = *reinterpret_cast<const float4*>(row + n_ff + i0);
+         }
++        if constexpr (clamp) {
++            g4.x = fminf(g4.x, limit);
++            g4.y = fminf(g4.y, limit);
++            g4.z = fminf(g4.z, limit);
++            g4.w = fminf(g4.w, limit);
++            u4.x = fminf(fmaxf(u4.x, -limit), limit);
++            u4.y = fminf(fmaxf(u4.y, -limit), limit);
++            u4.z = fminf(fmaxf(u4.z, -limit), limit);
++            u4.w = fminf(fmaxf(u4.w, -limit), limit);
++        }
+         xi.x = g4.x / (1.0f + __expf(-g4.x)) * u4.x;
+         xi.y = g4.y / (1.0f + __expf(-g4.y)) * u4.y;
+         xi.z = g4.z / (1.0f + __expf(-g4.z)) * u4.z;
+@@ -580,6 +591,159 @@ namespace {
+ // retain them in a CUDA parameter, a Context, or a device-side callback.
+ thread_local const ShortRows* current_short_rows = nullptr;
+ 
++#if defined(STRATA_MMQ_IQ1M) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH_LIST__)
++// One CUDA block per useful I x J tile. Claimed shapes have no split-K;
++// every output still runs the baseline tile routine over its entire K.
++struct Compact128 {
++    int pairs[512];  // expert in high 16, J index in low 16
++};
++template<ggml_type type>
++__launch_bounds__(ggml_cuda_mmq_get_nthreads(type,128,false,GGML_PREC_Q8),
++                  ggml_cuda_mmq_get_occupancy(type,128,false,GGML_PREC_Q8))
++static __global__ void compact_mmq_128(
++        const char * __restrict__ x, const int * __restrict__ y, const int * __restrict__ ids,
++        const int * __restrict__ bounds, float * __restrict__ dst,
++        int ncols_y, int stride_row_x, int stride_col_dst, int stride_channel_x, const __grid_constant__ Compact128 work) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
++    constexpr int I = 128, J = 128;
++    extern __shared__ int selected[];
++    const int key = work.pairs[blockIdx.y];
++    const int z = key >> 16, tile = (key & 65535);
++    const int i = I*blockIdx.x;
++    const int low = bounds[z] + tile*J, count = bounds[z+1]-low;
++    const int t = threadIdx.x + 32*threadIdx.y;
++    if (t < J) selected[t] = t < count ? ids[low+t] : 0;
++    __syncthreads();
++    // Keep the 128-column map and the full K range for every expert.
++    // Only the final tile can have 1..48 live rows. The choice is
++    // uniform within the CTA. J=48 places tile_y after selected[0..47]
++    // and needs less shared memory than J=128 with the same X layout.
++    constexpr int tail = 48;
++    constexpr auto full = ggml_cuda_mmq_get_config(type, J, false, GGML_PREC_Q8);
++    constexpr auto last = ggml_cuda_mmq_get_config(type, tail, false, GGML_PREC_Q8);
++    if constexpr (last.type == type && last.J == tail && last.I == I && last.nthreads == full.nthreads &&
++                  last.rows_per_warp() == full.rows_per_warp() && last.sram_layout == full.sram_layout &&
++                  last.K_vram == full.K_vram && last.stream_k && !last.fallback) {
++        constexpr int H = 5120, FF = 2304;
++        const bool projection = (gridDim.x == FF/I && stride_row_x == H/256) ||
++                                (gridDim.x == H/I && stride_row_x == FF/256);
++        if (projection && count > 0 && count <= tail) {
++            // The 16-column variant changes the mapping of output
++            // rows to warps. Each output still runs the identical K
++            // loop with no reduction across threads or blocks.
++            constexpr auto tiny = ggml_cuda_mmq_get_config(type, 16, false, GGML_PREC_Q8);
++            static_assert(tiny.type == type && tiny.I == I && tiny.J == 16 &&
++                          tiny.nthreads == full.nthreads && tiny.rows_per_warp() == 16 &&
++                          tiny.K_vram == full.K_vram && tiny.sram_layout == full.sram_layout &&
++                          tiny.stream_k && !tiny.fallback);
++            if (count <= 16) {
++                mul_mat_q_process_tile<type,16,false,false,GGML_PREC_Q8,false>(
++                    x,nullptr,z*stride_channel_x+i*stride_row_x,
++                    y+low*(sizeof(block_q8_1_mmq)/sizeof(int)),selected,dst+i,
++                    nullptr,nullptr,ggml_glu_op{},0.f,stride_row_x,ncols_y,stride_col_dst,
++                    I-1,count-1,0,stride_row_x);
++                return;
++            }
++            mul_mat_q_process_tile<type,tail,false,false,GGML_PREC_Q8,false>(
++                x,nullptr,z*stride_channel_x+i*stride_row_x,
++                y+low*(sizeof(block_q8_1_mmq)/sizeof(int)),selected,dst+i,
++                nullptr,nullptr,ggml_glu_op{},0.f,stride_row_x,ncols_y,stride_col_dst,
++                I-1,count-1,0,stride_row_x);
++            return;
++        }
++    }
++    mul_mat_q_process_tile<type,J,false,false,GGML_PREC_Q8,false>(
++        x,nullptr,z*stride_channel_x+i*stride_row_x,
++        y+low*(sizeof(block_q8_1_mmq)/sizeof(int)),selected,dst+i,
++        nullptr,nullptr,ggml_glu_op{},0.f,stride_row_x,ncols_y,stride_col_dst,
++        I-1,count-1,0,stride_row_x);
++#else
++    NO_DEVICE_CODE;
++#endif
++}
++template<ggml_type type>
++static void compact_launch_128(const mmq_args& a, cudaStream_t s, const Compact128& work, int tiles) {
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    const auto cfg = ggml_cuda_mmq_get_config(type,128,false,cc);
++    const size_t smem=mmq_get_nbytes_shared(cfg,cc);
++    static thread_local bool ready[GGML_CUDA_MAX_DEVICES] = {};
++    const int dev = ggml_cuda_get_device();
++    if (!ready[dev]) {
++        CUDA_CHECK(cudaFuncSetAttribute(compact_mmq_128<type>,cudaFuncAttributeMaxDynamicSharedMemorySize,(int)smem));
++        ready[dev] = true;
++    }
++    const int ny = (int)(a.nrows_x/128);
++    const dim3 grid(ny,tiles,1);
++    compact_mmq_128<type><<<grid,dim3(32,cfg.nthreads/32),smem,s>>>(
++        a.x,a.y,a.ids_dst,a.expert_bounds,a.dst,a.ncols_y,a.stride_row_x,a.nrows_dst,a.stride_channel_x,work);
++}
++
++// Build a compact launch only when the rectangular grid would issue
++// substantially more blocks. The map is passed by value, never kept by
++// the stream or derived by reading the GPU's bounds back to the host.
++static bool try_compact_mmq(const mmq_args& a, const int32_t* b, cudaStream_t stream, bool short_batch) {
++    if (short_batch) {
++        if (a.J_best < 48 || a.J_best > 128 || a.J_best % 16 ||
++            a.nchannels_x < 16 || a.ncols_dst > 6144 || a.ncols_max > 1024 ||
++            !((a.nrows_x == 2304 && a.ncols_x == 5120 && a.nrows_dst == 4608) ||
++              (a.nrows_x == 5120 && a.ncols_x == 2304 && a.nrows_dst == 5120))) return false;
++    } else if (a.J_best != 128) return false;
++    if (!b || !a.ids_dst || !a.expert_bounds || a.fusion.gate || a.y_scale ||
++        a.nchannels_x != a.nchannels_y || a.nchannels_x < 1 || a.nchannels_x > 384 ||
++        a.ncols_dst < 1 || a.ncols_dst > 512*128 || a.ncols_max < 1 || a.ncols_max > a.ncols_dst ||
++        a.nrows_x < 128 || a.nrows_x%128 || a.ncols_x < 256 || a.ncols_x%256 ||
++        a.stride_row_x != a.ncols_x/256 || a.stride_channel_x <= 0 ||
++        a.stride_channel_x > INT32_MAX/a.nchannels_x || a.stride_channel_x < a.nrows_x*a.stride_row_x ||
++        a.nrows_dst < a.nrows_x || a.nrows_dst > INT32_MAX/a.ncols_dst ||
++        b[0] || b[a.nchannels_x] != a.ncols_dst) return false;
++    const auto t=a.type_x;
++    if (t != GGML_TYPE_IQ1_M && t != GGML_TYPE_IQ2_XXS && t != GGML_TYPE_IQ2_XS) return false;
++    static const bool tile_only = [] {
++        const char * v = std::getenv("GGML_CUDA_MMQ_STREAM_K_MOE");
++        return !v || *v != '1';
++    }();
++    if (!tile_only) return false;
++    const auto& info=ggml_cuda_info().devices[ggml_cuda_get_device()];
++    if (info.cc != GGML_CUDA_CC_BLACKWELL || ggml_cuda_highest_compiled_arch(info.cc) != 1200) return false;
++    const auto cfg=ggml_cuda_mmq_get_config(t,128,false,info.cc);
++    if (cfg.type != t || cfg.I != 128 || cfg.J != 128 || cfg.nthreads != 256 ||
++        !cfg.stream_k || cfg.fallback || mmq_get_nbytes_shared(cfg,info.cc) > info.smpbo) return false;
++    if (short_batch) {
++        const auto old=ggml_cuda_mmq_get_config(t,a.J_best,false,info.cc);
++        if (old.type != t || old.J != a.J_best || old.I != cfg.I || old.nthreads != cfg.nthreads ||
++            old.K_vram != cfg.K_vram || old.sram_layout != cfg.sram_layout ||
++            !old.stream_k || old.fallback || mmq_get_nbytes_shared(old,info.cc) > info.smpbo) return false;
++    }
++    Compact128 map{};
++    int used=0, old_cost=0, cost=0;
++    for (int e=0;e<a.nchannels_x;++e) {
++        if (b[e+1]<=b[e] || b[e+1]>a.ncols_dst) return false;
++        const int rows=b[e+1]-b[e];
++        if (rows>a.ncols_max) return false;
++        if (short_batch) {
++            // Same fixed cost estimate as short_rows_j, but charge only
++            // the last tile at its actual width. Keep a 10% margin.
++            const int rem = rows % 128;
++            old_cost += ((rows+a.J_best-1)/a.J_best)*(a.J_best+48);
++            cost += (rows/128)*(128+48) + (rem ? 48 + (rem<=16 ? 16 : rem<=48 ? 48 : 128) : 0);
++        }
++        for (int j=0;j*128<rows;++j) {
++            if (used == 512) return false;
++            map.pairs[used++]=(e<<16)|j;
++        }
++    }
++    if (short_batch ? 10*cost > 9*old_cost : used*3 > a.nchannels_x*((a.ncols_max+127)/128)) return false;
++    switch (t) {
++        case GGML_TYPE_IQ1_M:   compact_launch_128<GGML_TYPE_IQ1_M>(a,stream,map,used); break;
++        case GGML_TYPE_IQ2_XXS: compact_launch_128<GGML_TYPE_IQ2_XXS>(a,stream,map,used); break;
++        case GGML_TYPE_IQ2_XS:  compact_launch_128<GGML_TYPE_IQ2_XS>(a,stream,map,used); break;
++        default: return false;
++    }
++    return true;
++}
++#endif
++
++
+ #if !defined(GGML_USE_HIP)
+ int short_rows_j(const Product& p, int width, int cc, size_t smpbo, const int32_t* b) {
+     if (cc != GGML_CUDA_CC_BLACKWELL || (width != 96 && width != 112 && width != 128) ||
+@@ -666,7 +830,7 @@ void Context::run(const Product& p, void* stream) {
+         }
+         if (J_best <= 0) throw std::runtime_error("moe_mmq: no MMQ tile fits");
+ #if !defined(GGML_USE_HIP)
+-        if (!fallback && !glu_gate_ && current_short_rows && current_short_rows->product == &p)
++        if (!fallback && !glu_gate_ && current_short_rows && !current_short_rows->compact && current_short_rows->product == &p)
+             J_best = short_rows_j(p, (int) J_best, cc, smpbo, current_short_rows->host);
+ #endif
+     }
+@@ -688,6 +852,13 @@ void Context::run(const Product& p, void* stream) {
+     }
+     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
+     const cudaStream_t s = (cudaStream_t) stream;
++#if defined(STRATA_MMQ_IQ1M) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH_LIST__)
++    if (current_short_rows && current_short_rows->product == &p &&
++        !p.tab && try_compact_mmq(a, current_short_rows->host, s, !current_short_rows->compact)) {
++        ck(cudaGetLastError(), "compact MMQ");
++        return;
++    }
++#endif
+     if (p.tab) {
+         if (p.n > kGatherGroupMax) {
+             std::fprintf(stderr, "prefill mmq: a pointer table holds at most %d experts (got %d)\n", kGatherGroupMax, p.n);
+@@ -948,6 +1119,23 @@ void swiglu_clamp(const float* gu, float* h, int64_t rows, int64_t n_ff, bool in
+     ck(cudaGetLastError(), "swiglu_clamp");
+ }
+ 
++bool try_swiglu_clamp_d4(const float* gu, void* hq, int64_t rows, int64_t width, int t, float limit, void* stream) {
++#if !defined(__HIPCC__) && defined(STRATA_MMQ_IQ1M)
++    if (width != 2304 || rows <= 0 || rows > INT32_MAX || !gu || !hq ||
++        ((uintptr_t(gu) | uintptr_t(hq)) & 15) ||
++        (t != GGML_TYPE_IQ1_M && t != GGML_TYPE_IQ2_XXS && t != GGML_TYPE_IQ2_XS) ||
++        mmq_get_q8_1_ds_layout(activation_quant_type(t)) != MMQ_Q8_1_DS_LAYOUT_D4 ||
++        ggml_cuda_info().devices[ggml_cuda_get_device()].cc != 1200) return false;
++    swiglu_quant_kernel<false, 2304, true><<<dim3((unsigned)rows, 5), 128, 0, (cudaStream_t)stream>>>(
++        gu, (block_q8_1_mmq*)hq, rows, limit);
++    ck(cudaGetLastError(), "swiglu clamp D4");
++    return true;
++#else
++    (void)gu; (void)hq; (void)rows; (void)width; (void)t; (void)limit; (void)stream;
++    return false;
++#endif
++}
++
+ bool swiglu_quant_ok(int t) {
+ #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+     // the q8_1 D4 rows quantize() writes for a down product's H (K 640)
+@@ -962,8 +1150,8 @@ void swiglu_quant(const float* gu, void* hq, int64_t rows, bool interleaved, voi
+ #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+     if (rows <= 0) return;
+     const dim3 grid((unsigned) rows, 2);
+-    if (interleaved) swiglu_quant_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
+-    else swiglu_quant_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows);
++    if (interleaved) swiglu_quant_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, 0.0f);
++    else swiglu_quant_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, 0.0f);
+     ck(cudaGetLastError(), "swiglu_quant");
+ #else
+     (void) gu; (void) hq; (void) rows; (void) interleaved; (void) stream;
+diff --git a/tools/v41/engine/ds41_dense.cpp b/tools/v41/engine/ds41_dense.cpp
+index 410f0d957..5d444887f 100644
+--- a/tools/v41/engine/ds41_dense.cpp
++++ b/tools/v41/engine/ds41_dense.cpp
+@@ -240,7 +240,7 @@ struct Ds41Dense::Impl {
+ 
+     int64_t D = 0, HC = 0, DH = 0, DHR = 0, NH = 0, OG = 0, OL = 0, OGD = 0, RQ = 0, SWA = 0, RAW = 0;
+     bool o_fp8 = false;   ///< cfg.o_fp8 || STRATA_O_FP8=1 || the GGUF's deepseek41.attention.output_fp8 (model.py 1214)
+-    ggml_backend_buffer_type_t oa_mmvq_buft = nullptr;   // SM120 direct MMVQ on this instance's device
++    ggml_backend_buffer_type_t oa_direct_buft = nullptr;   // SM120 direct MMVQ/MMQ on this instance's device
+     int64_t IH = 0, ID = 0, ITOP = 0, NE = 0, NU = 0, NFF = 0, NC = 0, CB = 0, CBS = 0, EC = 0, ED = 0;
+     int64_t cmax[3] = { 0, 0, 0 };        // compressed rows per ratio (index 1 / 2)
+ 
+@@ -1090,7 +1090,18 @@ struct B {
+     }
+     // RoPE over the last `nd` dims of each `ne0` row (model.py apply_rotary_emb: adjacent pairs = NORMAL mode).
+     // ratio > 0: compress_rope_theta with YaRN; ratio 0: rope_theta, no YaRN (model.py Attention.__init__)
+-    ggml_tensor * rope(ggml_tensor * a, ggml_tensor * pos, int64_t ratio, bool back = false) const {
++    // This caller has a single use for the fresh projection/attention
++    // result. Preserve all untouched channels by aliasing that result.
++    static bool private_rope_input(const ggml_tensor * a, bool back) {
++        const ggml_tensor * p = a->view_src;
++        return a->op == GGML_OP_RESHAPE && p && p == a->src[0] && !a->view_offs &&
++            p->op == (back ? GGML_OP_FLASH_ATTN_EXT : GGML_OP_MUL_MAT) &&
++            !p->view_src && !p->data && !p->buffer && !a->data && !a->buffer &&
++            !((a->flags | p->flags) & GGML_TENSOR_FLAG_OUTPUT) &&
++            a->type == GGML_TYPE_F32 && ggml_is_contiguous(a) && ggml_is_contiguous(p) &&
++            ggml_nbytes(a) == ggml_nbytes(p);
++    }
++    ggml_tensor * rope(ggml_tensor * a, ggml_tensor * pos, int64_t ratio, bool back = false, bool reuse = false) const {
+         const bool yarn = ratio != 0;
+         const float base = (float) (yarn ? g->compress_rope_base : g->rope_base);
+         const float fscale = yarn ? (float) (1.0 / g->rope_factor) : 1.0f;
+@@ -1100,6 +1111,13 @@ struct B {
+         const float bf = yarn ? (float) g->beta_fast : 0.0f, bsl = yarn ? (float) g->beta_slow : 0.0f;
+         const int n_ctx = yarn ? (int) g->orig_ctx : 0;
+         const int nd = (int) g->d_rope;
++        if (reuse && private_rope_input(a, back)) {
++            ggml_tensor * r = ggml_rope_ext_inplace(c, a, pos, nullptr, nd, GGML_ROPE_TYPE_NORMAL,
++                                                   n_ctx, base, fscale, ext, attn, bf, bsl);
++            // Same op selection as ggml_rope_ext_back, retaining the view.
++            if (back) r->op = GGML_OP_ROPE_BACK;
++            return ggml_rope_set_offset(r, (int) (a->ne[0] - nd));
++        }
+         ggml_tensor * r = back ? ggml_rope_ext_back(c, a, pos, nullptr, nd, GGML_ROPE_TYPE_NORMAL, n_ctx, base, fscale, ext, attn, bf, bsl)
+                                : ggml_rope_ext(c, a, pos, nullptr, nd, GGML_ROPE_TYPE_NORMAL, n_ctx, base, fscale, ext, attn, bf, bsl);
+         return ggml_rope_set_offset(r, (int) (a->ne[0] - nd));
+@@ -1262,7 +1280,7 @@ bool Ds41Dense::Impl::compute(ggml_cgraph * gf, bool cached, bool async) {
+     bool ok_alloc = a.alloc(gf, cached && env_on("DS41_GRAPH_REUSE", true));
+     const double tq1 = g_dprof_on ? dprof_now() : 0;
+     if (!ok_alloc && oom_hook && oom_hook()) {   // something gave VRAM back: once more
+-        std::fprintf(stderr, "ds41_dense: graph buffer did not fit - freed the tier's prestage region, retrying\n");
++        std::fprintf(stderr, "ds41_dense: graph buffer did not fit - released tier buffers, retrying\n");
+         ok_alloc = a.alloc(gf, false);
+     }
+     alloc_failed = !ok_alloc;
+@@ -1778,27 +1796,41 @@ static ggml_cgraph * build_loop_cd(Ds41Dense::Impl & im, ggml_context * gc, int6
+ }
+ 
+ // SM120 uses the direct Q5_K MMVQ through six columns (ggml-cuda/mmvq.cu).
+-// Both its Q8_1 input packer and the result stores honour nb[1] and nb[2].
++// Full prompt spans use MMQ. Q8_1 packing, MMQ stores and stream-K fixup
++// all honour the column and channel strides, as MMVQ does for short passes.
+ // Exclude split/compute weights, alternate projections and other backends.
+ // User LoRA on O_b consumes the same contiguous oa_flat. Only loop adapters
+ // can add a second consumer of the grouped O_a layout.
+ static bool direct_oa_layout(const Ds41Dense::Impl & im, int il, int64_t n, const ggml_tensor * o) {
+-    if (!im.oa_mmvq_buft || n < 2 || n > 6 || im.rows_mode || im.x3 || im.lora_on(il) ||
++    if (!im.oa_direct_buft || im.rows_mode || im.x3 || im.lora_on(il) ||
+         im.D != 5120 || im.DH != 512 || im.NH != 64 || im.OGD != 4096 || im.OL != 1024 || im.OG != 8 ||
+         o->type != GGML_TYPE_F32 || !ggml_is_contiguous(o) || ggml_nelements(o) != im.OGD * im.OG * n) return false;
+     auto local_q5k = [&](const char * name, int64_t k, int64_t m) {
+         const ggml_tensor * w = im.BL(il, name);
+         return w && w->type == GGML_TYPE_Q5_K && w->ne[0] == k && w->ne[1] == m && ggml_is_matrix(w) &&
+-               ggml_is_contiguous(w) && w->buffer && ggml_backend_buffer_get_type(w->buffer) == im.oa_mmvq_buft &&
++               ggml_is_contiguous(w) && w->buffer && ggml_backend_buffer_get_type(w->buffer) == im.oa_direct_buft &&
+                ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+     };
+     return local_q5k("attn_output_a.weight", im.OGD, im.OG * im.OL) &&
+            local_q5k("attn_output_b.weight", im.OG * im.OL, im.D);
+ }
+ 
++// The wide state persists across graphs. Reuse a fresh operation's output
++// descriptor as a view of its final slot, retaining all graph dependencies.
++// This is restricted to slots whose previous contents have no further uses.
++static void prompt_write_to(ggml_tensor * result, const ggml_tensor * slot) {
++    GGML_ASSERT(!result->view_src && !result->data && slot->view_src && slot->data &&
++                ggml_are_same_shape(result, slot) && slot->type == result->type &&
++                ggml_is_contiguous(result) && ggml_is_contiguous(slot));
++    result->view_src = slot->view_src;
++    result->view_offs = slot->view_offs;
++    result->data = slot->data;
++    ggml_set_output(result);
++}
++
+ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il, int64_t n, int64_t col0 = 0,
+                                 bool late_shexp = false, bool tail = false, bool prefill = false, bool verify_hc = false,
+-                                bool pack_prompt_index = false) {
++                                bool wide_span = false) {
+     // tail (STRATA_ATTN_TAIL): build_attn without the FFN hc mixes, the shared expert and their writes (post_f /
+     // comb_f / shexp / pre_state) - its single-token graphs, completed by build_attn_tail
+     using L_t = Ds41Dense::Impl::Layer;
+@@ -1876,7 +1908,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+     ggml_tensor * qr = b.rms_w(loop_lora(im, gc, il, "wq_a", qa_m ? qa_m : im.MM(gc, il, "attn_q_a.weight", xn), xn),
+                                im.BL(il, "attn_q_a_norm.weight"));
+     ggml_tensor * q = ggml_reshape_3d(gc, loop_lora(im, gc, il, "wq_b", im.MM(gc, il, "attn_q_b.weight", qr), qr), DH, NH, n);
+-    q = b.rope(q, pos, r);
++    q = b.rope(q, pos, r, false, wide_span && !im.cpu);
+ 
+     // ---- the attention core runs per GROUP: the pass's columns of one conversation (one batch slot) on that slot's own
+     // state - its window ring, its compressor state, its compressed KV + indexer keys and its visible-row count.  A
+@@ -2018,7 +2050,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+                         // CUDA hints for verification (cache kind 22) and a full, untiled prompt span.
+                         // Neither changes the indexer's inputs, outputs or graph dependencies.
+                         if (verify_hc) sc->op_params[0] = 1;
+-                        else if (pack_prompt_index && whole && wq && !vis && SWA == 128 && K == 512) sc->op_params[0] = 2;
++                        else if (wide_span && whole && wq && !vis && SWA == 128 && K == 512) sc->op_params[0] = 2;
+                         sc = ggml_reshape_2d(gc, sc, gcap, nq);
+                         if (L.uses_cand) {   // rank only inside cand_layer's candidate blocks
+                             const int64_t nblk = (gcap + im.CBS - 1) / im.CBS, ncb = std::min<int64_t>(im.CB, nblk);
+@@ -2103,6 +2135,15 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+             }
+ #endif
+             const int64_t M0 = SWA + Kc->ne[1], pad = M0 % 256 ? 256 - M0 % 256 : 0;
++            // Every selected row comes from this indexer's active prefix.
++            // Describe that prefix explicitly so the CUDA backend can reuse
++            // one F16 row across all queries in this span.
++            const bool table = wide_span && im.oa_direct_buft && whole && SWA == 128 &&
++                    kc_src->type == GGML_TYPE_NVFP4 && wsrc->type == GGML_TYPE_F32 &&
++                    L.idxl >= 0 && im.ly[(size_t) L.idxl].ratio == r &&
++                    gcap <= kc_src->ne[1] && M0 + pad >= 512 &&
++                    1 + gcap + wsrc->ne[1] <= gk * (M0 + pad) / 2;
++            if (table) kc_src = ggml_view_2d(gc, kc_src, DH, gcap, kc_src->nb[1], 0);
+             ggml_tensor * Kall = ggml_dsv41_kv_gather(gc, wsrc, ggml_reshape_2d(gc, widx, SWA, gk), kc_src,
+                                                       ggml_reshape_2d(gc, kc_idx, Kc->ne[1], gk), (int) pad);
+             ggml_tensor * Mall = ggml_concat(gc, Mw, Mc, 0);
+@@ -2112,6 +2153,12 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+             ggml_tensor * k4 = ggml_reshape_4d(gc, Kall, DH, M, 1, gk);
+             ggml_tensor * q4 = ggml_permute(gc, ggml_reshape_4d(gc, gq, DH, NH, 1, gk), 0, 2, 1, 3);    // [DH, 1, NH, k]
+             ggml_tensor * m4 = ggml_cast(gc, ggml_reshape_4d(gc, Mall, M, 1, 1, gk), GGML_TYPE_F16);
++            if (table) {
++                // Leave GATHER -> RESHAPE -> FLASH_ATTN consecutive. Without
++                // CUDA graph fusion the original operations remain valid.
++                Kall->op_params[1] = 1;
++                outs.push_back(m4);
++            }
+             ggml_tensor * og = ggml_flash_attn_ext(gc, q4, k4, k4, m4, 1.0f / std::sqrt((float) DH), 0.0f, 0.0f);
+             ggml_flash_attn_ext_add_sinks(og, im.BL(il, "attn_sinks.weight"));
+             o_parts.push_back(ggml_reshape_3d(gc, og, DH, NH, gk));
+@@ -2123,16 +2170,26 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+         int64_t M = Kall->ne[1];
+         if (!im.cpu && M % 256) {   // ggml-cuda's flash-attn for d 512 wants the key count a multiple of 256
+             const int64_t pad = 256 - M % 256;
+-            // F16 has no CUDA pad: concat zeros gathered from the one zero row (F16 -> F16, exact) - the same zeros.
+-            // The F32 pad kernel clamps its grid at 65,535 rows (ggml-cuda/pad.cu: min(ne1, 65535)), so it leaves
+-            // every row past that unwritten: a prompt whose visible key count crosses 65,535 would attend to
+-            // uninitialised device memory.  Past the limit build the pad rows explicitly too - the same zeros, no
+-            // pad kernel.  (mab776's 251k-token 1017 run hit this on the other pad site; same class of bug.)
+-            Kall = (f16 || M + pad > 65535)
+-                 ? ggml_concat(gc, Kall, f16
+-                       ? ggml_reshape_3d(gc, rows_as(gc, im.zpad16, ggml_view_1d(gc, im.zidx, pad * gk, 0), true), DH, pad, gk)
+-                       : ggml_fill(gc, ggml_new_tensor_3d(gc, GGML_TYPE_F32, DH, pad, gk), 0.0f), 1)
+-                 : ggml_pad(gc, Kall, 0, (int) pad, 0, 0);
++            if ((prefill || wide_span) && kv_gather && f16 && !Kc && gk > 1) {
++                // Window-only attention. One indexed zero row keeps the second
++                // source nonempty. Let the same gather fill all remaining pad
++                // rows instead of materialising and concatenating two tensors.
++                // f16 above already checks that zidx covers 255 * gk entries.
++                ggml_tensor * zeros = ggml_view_2d(gc, im.zidx, 1, gk, sizeof(int32_t), 0);
++                Kall = ggml_dsv41_kv_gather(gc, wsrc, ggml_reshape_2d(gc, widx, SWA, gk),
++                                             im.zpad16, zeros, (int) (pad - 1));
++            } else {
++                // F16 has no CUDA pad: concat zeros gathered from the one zero row (F16 -> F16, exact) - the same zeros.
++                // The F32 pad kernel clamps its grid at 65,535 rows (ggml-cuda/pad.cu: min(ne1, 65535)), so it leaves
++                // every row past that unwritten: a prompt whose visible key count crosses 65,535 would attend to
++                // uninitialised device memory.  Past the limit build the pad rows explicitly too - the same zeros, no
++                // pad kernel.  (mab776's 251k-token 1017 run hit this on the other pad site; same class of bug.)
++                Kall = (f16 || M + pad > 65535)
++                     ? ggml_concat(gc, Kall, f16
++                           ? ggml_reshape_3d(gc, rows_as(gc, im.zpad16, ggml_view_1d(gc, im.zidx, pad * gk, 0), true), DH, pad, gk)
++                           : ggml_fill(gc, ggml_new_tensor_3d(gc, GGML_TYPE_F32, DH, pad, gk), 0.0f), 1)
++                     : ggml_pad(gc, Kall, 0, (int) pad, 0, 0);
++            }
+             Mall = ggml_concat(gc, Mall, ggml_fill(gc, ggml_new_tensor_2d(gc, GGML_TYPE_F32, pad, gk), NEG_INF), 0);
+             M += pad;
+         }
+@@ -2175,9 +2232,11 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+     }
+     ggml_tensor * o = o_parts[0];
+     for (size_t i = 1; i < o_parts.size(); ++i) o = ggml_concat(gc, o, o_parts[i], 2);         // [DH, NH, n]
+-    o = b.rope(o, pos, r, true);                                                               // de-RoPE the output
++    o = b.rope(o, pos, r, true, wide_span && !im.cpu);                                                               // de-RoPE the output
+     // grouped output LoRA (model.py: einsum over groups) then wo_b
+-    const bool direct_oa = verify_hc && !prefill && !tail && col0 == 0 && direct_oa_layout(im, il, n, o);
++    const bool mmvq_oa = verify_hc && col0 == 0 && n >= 2 && n <= 6;
++    const bool mmq_oa = wide_span && n == 512;
++    const bool direct_oa = (mmvq_oa || mmq_oa) && !prefill && !tail && direct_oa_layout(im, il, n, o);
+     // The permutation moves whole 4096-element rows. Each 32-lane FP8 rounding
+     // group has the same values in the same order on either side of it.
+     if (direct_oa) o = fake_quant(gc, o, Ds41Quant::FP8_POW2_32);
+@@ -2191,7 +2250,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+     if (!oa_g) oa_g = ggml_mul_mat(gc, ggml_reshape_3d(gc, im.BL(il, "attn_output_a.weight"), im.OGD, im.OL, im.OG), o);
+     if (direct_oa) {
+         // Private fresh MUL_MAT result, before allocation, views or graph caching.
+-        // 512 blocks of two rows cover all 1024 rows exactly. The largest
++        // Both paths write 1024 rows per group. The largest
+         // element offset is (n-1)*8192 + 7*1024 + 1023 = n*8192-1.
+         GGML_ASSERT(oa_g->op == GGML_OP_MUL_MAT && !oa_g->view_src && oa_g->type == GGML_TYPE_F32);
+         oa_g->nb[2] = im.OL * sizeof(float);
+@@ -2210,6 +2269,16 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+ 
+     // ---- hc_post(attention) -> FFN hc: its mixes give the next layer's pre-mix; its input uses the attention's
+     ggml_tensor * h = ggml_dsv4_hc_post(gc, attn, x, a_post, a_join ? a_join : a_comb);     // [D, HC, n]
++    // In a single-stream prompt span the readers of the old state all
++    // precede h. The four-channel CUDA kernel reads all four residuals
++    // before it stores any of them. Leave Engram's extra state write alone.
++    const bool direct_h = wide_span && im.oa_direct_buft && !tail && !verify_hc && !a_join &&
++            D == 5120 && HC == 4 && x->view_src == im.x_state && x->data &&
++            im.hap->view_src == im.x_state && im.hap->view_offs == 0 &&
++            im.x_state->buffer && ggml_backend_buffer_get_type(im.x_state->buffer) == im.oa_direct_buft &&
++            ggml_backend_buffer_get_usage(im.x_state->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
++            ggml_is_contiguous(x) && ggml_is_contiguous(im.hap);
++    if (direct_h) prompt_write_to(h, x);
+     ggml_tensor * f_pre = nullptr, * f_post = nullptr, * f_comb = nullptr;
+     ggml_tensor * f_join = nullptr;
+     if (verify_hc) {
+@@ -2327,19 +2396,31 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+ 
+     // ---- shared expert (model.py Expert, clamped SwiGLU); late_shexp: its own graph (build_shexp_late)
+     ggml_tensor * se = (late_shexp || tail) ? nullptr : shexp_ffn(im, gc, il, fn);
++    // o_fn and shexp are distinct persistent matrices. No previous contents
++    // are used here. Retain the router's dependency on fn and make the
++    // shared expert an explicit graph output before the smaller state copies.
++    const bool direct_ff = direct_h && se && fn->op == GGML_OP_MUL &&
++            (se->op == GGML_OP_MUL_MAT || se->op == GGML_OP_ADD) &&
++            !fn->view_src && !se->view_src && !fn->data && !se->data &&
++            ggml_is_contiguous(fn) && ggml_is_contiguous(se);
++    if (direct_ff) {
++        prompt_write_to(fn, b.cols2(im.o_fn, D, n, col0));
++        prompt_write_to(se, b.cols2(im.shexp, D, n, col0));
++    }
+ 
+     // the layer's state writes.  -DSTRATA_DSV41_COPIES_OP=ON (the op is in
+     // tools/xolotl/ggml/xolotl-ggml.patch): batched into GGML_OP_DSV41_COPIES (up to 5 per launch, the same bytes; they stay
+     // where the ggml_cpy's were, after every read of the buffers).  STRATA_COPIES_SPLIT=1: one ggml_cpy each.
+     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> cps;
+-    cps.emplace_back(h, b.cols3(im.hap, D, HC, n, col0));
++    if (!direct_h) cps.emplace_back(h, b.cols3(im.hap, D, HC, n, col0));
+     if (!tail) {
+         cps.emplace_back(f_post, b.cols2(im.post_f, HC, n, col0));
+         cps.emplace_back(ggml_reshape_3d(gc, f_comb, HC, HC, n), b.cols3(im.comb_f, HC, HC, n, col0));
+     }
+-    if (se) cps.emplace_back(se, b.cols2(im.shexp, D, n, col0));
++    if (se && !direct_ff) cps.emplace_back(se, b.cols2(im.shexp, D, n, col0));
+     // fn / ids / wts as their own copies (not batched into COPIES_OP): STRATA_RB_HOOK reads them by tensor
+-    ggml_tensor * t_fn = ggml_cpy(gc, fn, b.cols2(im.o_fn, D, n, col0)), * t_ids = nullptr, * t_wts = nullptr;
++    ggml_tensor * t_fn = direct_ff ? fn : ggml_cpy(gc, fn, b.cols2(im.o_fn, D, n, col0));
++    ggml_tensor * t_ids = nullptr, * t_wts = nullptr;
+     outs.push_back(t_fn);
+     // STRATA_ROUTE_FUSE: the plain flat-bias selection only (vision rows and the smart / margin bias build theirs above;
+     // =2 takes the vision rows' mix into the op)
+@@ -2420,6 +2501,11 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+         cps.emplace_back(xw, b.cols2(im.o_xwts, im.NU, n, col0));
+     }
+     if (f_join) outs.push_back(f_join);
++    if (direct_ff) {
++        outs.push_back(f_post);
++        outs.push_back(f_comb);
++        outs.push_back(se);
++    }
+     if (!tail) cps.emplace_back(f_pre, b.cols2(im.pre_state, HC, n, col0));   // reads of pre_state happen above
+ #if defined(STRATA_DSV41_COPIES_OP)
+     static const bool copies_split = std::getenv("STRATA_COPIES_SPLIT") != nullptr;
+@@ -3010,7 +3096,9 @@ void Ds41Dense::clear_vision() {
+ static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
+     if (im.nbuf) { ggml_backend_buffer_free(im.nbuf); im.nbuf = nullptr; }
+     if (im.nctx) { ggml_free(im.nctx); im.nctx = nullptr; }
+-    im.NC = NC;
++    // Both the batch scheduler and set_columns() use NC to skip an allocation.
++    // Until the replacement has storage, even a narrower retry must allocate.
++    im.NC = 0;
+     ggml_init_params cp = { ggml_tensor_overhead() * 256, nullptr, true };
+     im.nctx = ggml_init(cp);
+     ggml_context * c = im.nctx;
+@@ -3081,6 +3169,7 @@ static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
+         ggml_backend_tensor_set(im.abl_v, im.abl_v_h.data(), 0, (size_t) D * 4);
+         ggml_backend_tensor_set(im.abl_rs, im.abl_rs_h.data(), 0, (size_t) D * 4);
+     }
++    im.NC = NC;
+     return true;
+ }
+ 
+@@ -3291,7 +3380,7 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
+             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, cfg.cuda_device) == cudaSuccess &&
+             major == 12 && minor == 0 &&
+             ggml_backend_get_default_buffer_type(im.backend) == ggml_backend_cuda_buffer_type(cfg.cuda_device)) {
+-            im.oa_mmvq_buft = ggml_backend_get_default_buffer_type(im.backend);
++            im.oa_direct_buft = ggml_backend_get_default_buffer_type(im.backend);
+         }
+     }
+ #endif
+@@ -3897,8 +3986,47 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
+         im.pack_off.push_back(off);
+         im.pack_sz.push_back(sz);
+     };
+-    // embeddings (F16 rows on the mmap)
+-    im.host_emb.resize((size_t) (D * n));
++    auto start_reads = [&]() {
++        im.eng_batch = im.engram.start(pos0, n, im.eng_rows, im.err);
++        if (!im.eng_batch) return false;
++        if (n > 64) im.first_table = FirstTable::fresh;
++        return true;
++    };
++    // A fresh text batch needs no embedding, device state or index maps to
++    // issue its reads. Validate all token ids before updating the history.
++    // Keep image spans, packed inputs, pending and prefetched batches below.
++    const bool early = n > 64 && !im.cpu && !pack && !im.n_vis && !im.eng_batch &&
++                       !im.eng_ahead && im.eng_next_tids.empty() && im.engram.enabled();
++    struct PendingInputs {
++        Impl * owner = nullptr;
++        ~PendingInputs() { if (owner) owner->discard_engram(); }
++    } pending;
++    if (early) {
++        for (int t = 0; t < n; ++t)
++            if (tids[t] < 0 || tids[t] >= im.g.vocab) { im.err = "token id out of range"; return false; }
++        im.first_table = FirstTable::off;
++        for (int t = 0; t < n; ++t) im.engram.set_token(pos0 + t, tids[t]);
++        if (!start_reads()) return false;
++        pending.owner = &im;
++    }
++    // The synchronous tensor upload completes before we reuse each block.
++    // Preserve the full buffer for image substitution, ablation and profiling.
++    constexpr int emb_block = 2048;
++    const bool split_emb = n > emb_block && !im.cpu && !pack && !im.n_vis &&
++                           im.abl_v_h.empty() && !embd_prof_on() && !g_dprof_on;
++    if (split_emb && !early) {
++        // A prefetched pass may not have validated its IDs yet. Never commit
++        // part of a batch with a bad token, including a bad final token.
++        for (int t = 0; t < n; ++t)
++            if (tids[t] < 0 || tids[t] >= im.g.vocab) { im.err = "token id out of range"; return false; }
++    }
++    im.host_emb.resize((size_t) (D * (split_emb ? emb_block : n)));
++    std::vector<float> img;
++    if (split_emb && im.vision) {
++        // A vision-enabled server also uploads a zero mask for text.
++        img.assign((size_t) n, 0.0f);
++        put(im.i_img, img.data(), (size_t) n * sizeof(float));
++    }
+     // STRATA_EMBD_PROF=1 (diagnostic, rb30): each row's read time; a row over 50 us waited (for a page, mostly - not a
+     // fault count).  Summed apart for calls of several rows and of one, printed and reset by embd_prof_report.
+     const bool eprof = embd_prof_on();
+@@ -3906,7 +4034,12 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
+     for (int t = 0; t < n; ++t) {
+         if (tids[t] < 0 || tids[t] >= im.g.vocab) { im.err = "token id out of range"; return false; }
+         const auto tr = eprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+-        strata::v41::ds41_embd_row(im.embd, im.embd_type, D, tids[t], im.host_emb.data() + (size_t) (t * D));
++        const int row = split_emb ? t % emb_block : t;
++        strata::v41::ds41_embd_row(im.embd, im.embd_type, D, tids[t], im.host_emb.data() + (size_t) (row * D));
++        if (split_emb && (row + 1 == emb_block || t + 1 == n)) {
++            const size_t stride = (size_t) D * sizeof(float);
++            ggml_backend_tensor_set(im.i_emb, im.host_emb.data(), (t - row) * stride, (row + 1) * stride);
++        }
+         if (eprof) {
+             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+             ++es.rows;
+@@ -3914,11 +4047,10 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
+             if (ms > 0.05) { ++es.slow; es.slow_ms += ms; }
+         }
+     }
+-    ablate_rows(im, im.host_emb.data(), n);
++    if (!split_emb) ablate_rows(im, im.host_emb.data(), n);
+     // vision: overwrite the image span positions with the encoder's rows (model.py merge_image_embeddings) and mark
+     // them, so the router picks exp_probs_b_vl there and Engram skips them.  vis_pos is ascending, the pass contiguous.
+-    std::vector<float> img;
+-    if (im.vision) {
++    if (!split_emb && im.vision) {
+         img.assign((size_t) n, 0.0f);
+         for (int v = 0; v < im.n_vis; ++v) {
+             const int64_t p = im.vis_pos[v];
+@@ -3929,7 +4061,7 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
+         }
+         put(im.i_img, img.data(), (size_t) n * 4);
+     }
+-    put(im.i_emb, im.host_emb.data(), im.host_emb.size() * 4);
++    if (!split_emb) put(im.i_emb, im.host_emb.data(), im.host_emb.size() * 4);
+     std::vector<int32_t> pos(n);
+     for (int t = 0; t < n; ++t) pos[t] = pos0 + t;
+     put(im.i_pos, pos.data(), (size_t) n * 4);
+@@ -3990,10 +4122,8 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
+         put(im.i_sidx, si.data(), si.size() * 4);
+         put(im.i_sslot, ss.data(), ss.size() * 4);
+     }
+-    // Engram rows: hash the whole pass now and START the (dedup/sort/coalesce) reads; they are waited - and the rows
+-    // moved to the state tensor - by the first Engram layer's span (engram_ready), so the disk read overlaps the
+-    // embeddings upload, the init graph and the layers below it.  A tiny batch (decode) still runs on the caller.
+-    if (im.engram.enabled()) {
++    // Other passes adopt a read-ahead or start after the image mask is known.
++    if (!early && im.engram.enabled()) {
+         if (!engram_ready(im)) return false;    // flush a still-pending batch from a previous pass first
+         bool ahead_hit = false;                 // STRATA_DS41_ENGRAM_AHEAD: this pass's reads already running
+         if (!engram_ahead_take(im, pos0, n, ahead_hit)) return false;
+@@ -4017,12 +4147,11 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
+             for (size_t e = 0; e < im.eng_rows.size() && e < 2; ++e)
+                 put(im.i_eng[e], im.eng_rows[e].data(), im.eng_rows[e].size() * 4);
+         } else if (!ahead_hit) {
+-            im.eng_batch = im.engram.start(pos0, n, im.eng_rows, im.err);
+-            if (!im.eng_batch) return false;
+-            if (pos0 == 0 && n == 32768) im.first_table = FirstTable::fresh;
++            if (!start_reads()) return false;
+         }
+     }
+     if (pk && !flush_pack(im)) return false;
++    pending.owner = nullptr;
+     return true;
+ }
+ 
+@@ -4033,16 +4162,18 @@ void Ds41Dense::cancel_prompt_engram() noexcept {
+ void Ds41Dense::engram_next(const int * tids, int n, int pos0, bool initial_batch) {
+     Impl & im = *p_;
+     im.eng_next_tids.clear();
++    // A single-batch prompt also benefits from consuming table 0 at layer 1.
++    // Arm it before deciding whether there is another batch to prefetch.
++    if (initial_batch && im.first_table == Impl::FirstTable::fresh && im.batch > 64 &&
++        im.S == 512 && !im.cpu && !im.rows_mode && !im.n_vis && engram_ahead_on() &&
++        im.eng_batch && !im.eng_ahead && im.eng_rows.size() == 2 && im.EC == 24 && im.ED == 256 &&
++        im.nl > 14 && im.owns_layer(1) && im.owns_layer(14) && im.ly[1].eslot == 0 && im.ly[14].eslot == 1)
++        im.first_table = Impl::FirstTable::armed;
+     // only a prompt-sized chunk (> 64 rows: a smaller pass reads its rows synchronously into eng_rows)
+     if (!engram_ahead_on() || !im.engram.enabled() || !tids || n <= 64 || pos0 < 0 ||
+         (int64_t) pos0 + n > im.cfg.ctx_max) return;
+     im.eng_next_tids.assign(tids, tids + n);
+     im.eng_next_pos0 = pos0;
+-    if (initial_batch && im.first_table == Impl::FirstTable::fresh && n == 32768 && pos0 == 32768 &&
+-        im.batch_pos0 == 0 && im.batch == 32768 && im.S == 512 && !im.cpu && !im.rows_mode && !im.n_vis &&
+-        im.eng_batch && !im.eng_ahead && im.eng_rows.size() == 2 && im.EC == 24 && im.ED == 256 &&
+-        im.nl > 14 && im.owns_layer(1) && im.owns_layer(14) && im.ly[1].eslot == 0 && im.ly[14].eslot == 1)
+-        im.first_table = Impl::FirstTable::armed;
+ }
+ 
+ // Single-sequence verification only. Use the live pass caps, but build disposable graphs
+@@ -4632,8 +4763,8 @@ bool Ds41Dense::attn_router_spans(int il, int col0, int total_n, int sb) {
+             ggml_init_params p = { im.pf_meta.size(), im.pf_meta.data(), true };
+             ggml_context * gc = ggml_init(p);
+             // Keep the async path's existing FA dispatch (prefill=false).
+-            const bool pack_index = sb == 512 && m == sb && wide_prompt() && !im.rows_mode;
+-            ggml_cgraph * gf = build_attn(im, gc, il, m, c, false, false, false, false, pack_index);
++            const bool wide_span = sb == 512 && m == sb && wide_prompt() && !im.rows_mode;
++            ggml_cgraph * gf = build_attn(im, gc, il, m, c, false, false, false, false, wide_span);
+             const bool ok = im.compute(gf, false, true);
+             ggml_free(gc);
+             if (ok) {
+diff --git a/tools/v41/engine/ds41_engram.cpp b/tools/v41/engine/ds41_engram.cpp
+index 6f5924042..13b3d6680 100644
+--- a/tools/v41/engine/ds41_engram.cpp
++++ b/tools/v41/engine/ds41_engram.cpp
+@@ -879,7 +879,7 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::v
+     std::vector<int64_t> ids((size_t) (nel * m));
+     for (int64_t e = 0; e < nel; ++e)
+         for (int64_t t = 0; t < n; ++t) hash(pos0 + t, (int) e, &ids[(size_t) ((e * n + t) * cols_)]);
+-    return start_ids(ids, n, out, err, pos0 == 0);
++    return start_ids(ids, n, out, err, n > 64);
+ }
+ 
+ bool Ds41Engram::rows_at(const int * slot, const int64_t * pos, int n, std::vector<std::vector<float>> & out, std::string & err) {
+@@ -897,7 +897,7 @@ bool Ds41Engram::rows_at(const int * slot, const int64_t * pos, int n, std::vect
+ 
+ // The reads of n rows' hash ids (ids[(e * n + t) * cols + c], every Engram slot e): start() and rows_at().
+ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start_ids(std::vector<int64_t> & ids, int n, std::vector<std::vector<float>> & out,
+-                                                         std::string & err, bool initial) {
++                                                         std::string & err, bool prompt) {
+     const int64_t nel = (int64_t) tables_.size();
+     auto b = std::make_shared<Batch>();
+     b->n = n;
+@@ -938,9 +938,35 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start_ids(std::vector<int64_t> &
+         // pack (row_id << 32 | slot) so the sort is a plain integer sort - no comparator, no indirection
+         auto & pk = b->packed[(size_t) e];
+         pk.resize((size_t) m);
+-        const int64_t * id = &ids[(size_t) (e * m)];
+-        for (int64_t i = 0; i < m; ++i) pk[(size_t) i] = ((uint64_t) (uint32_t) id[i] << 32) | (uint32_t) i;
+-        std::sort(pk.begin(), pk.end());
++        int64_t * id = &ids[(size_t) (e * m)];
++        if (m < 16384 || m > UINT32_MAX) {
++            for (int64_t i = 0; i < m; ++i) pk[(size_t) i] = ((uint64_t) (uint32_t) id[i] << 32) | (uint32_t) i;
++            std::sort(pk.begin(), pk.end());
++        } else {
++            // Slots are already ascending. Four stable byte passes on row id
++            // preserve that tie order. Reuse this table's consumed hash ids.
++            uint32_t pos[4][256] = {};
++            for (int64_t i = 0; i < m; ++i) {
++                const uint32_t row = (uint32_t) id[i];
++                pk[(size_t) i] = ((uint64_t) row << 32) | (uint32_t) i;
++                for (int d = 0; d < 4; ++d) ++pos[d][(row >> (8*d)) & 255];
++            }
++            for (auto & digit : pos) {
++                uint32_t sum = 0;
++                for (auto & bucket : digit) {
++                    const uint32_t count = bucket;
++                    bucket = sum;
++                    sum += count;
++                }
++            }
++            for (int d = 0; d < 4; d += 2) {
++                for (uint64_t v : pk) id[pos[d][(v >> (32 + 8*d)) & 255]++] = (int64_t) v;
++                for (int64_t i = 0; i < m; ++i) {
++                    const uint64_t v = (uint64_t) id[i];
++                    pk[pos[d+1][(v >> (40 + 8*d)) & 255]++] = v;
++                }
++            }
++        }
+         // walk the sorted order once: unique rows (ascending -> ascending file offsets) and each unique row's slots
+         auto & uq = b->uniq[(size_t) e];
+         auto & rb = b->run_begin[(size_t) e];
+@@ -1005,16 +1031,30 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start_ids(std::vector<int64_t> &
+         constexpr int64_t HIT_CHUNK = 64;            // hits per work item
+         t->n = ng + ((int64_t) b->hits.size() + HIT_CHUNK - 1) / HIT_CHUNK;
+         Batch * bp = b.get();
+-        // The hot/cache hits normally come last. Do not use the prefix
+-        // protocol when a first-table write could be outside its groups.
+-        const bool split = initial && wide_pair && cols == 24 && dim == 256 &&
+-                           qtype_ == kIq4nl && wb == 144 && !srsz && b->hits.empty() &&
+-                           first_end > 0 && first_end < ng;
+-        const int64_t first = split ? first_end : 0;
++        // The first table may include hits. Move the hit tasks (including
++        // those for table 1) between the two sets of reads. Now every write
++        // to table 0 belongs to the prefix, including boundary hit chunks.
++        const bool split = prompt && nel == 2 && cols == 24 && dim == 256 &&
++                           qtype_ == kIq4nl && wb == 144 && !srsz && first_end < ng;
++        const int64_t first = split ? first_end + (t->n - ng) : 0;
+         if (split) bp->first_left.store(first, std::memory_order_relaxed);
+         auto read_range = [this, bp, dim, wb, srsz, ng](int64_t a, int64_t c) {
+             uint8_t bw[4096 + 512], bs[1024];
+             auto & outv = *bp->out;
++#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
++            // Keep a small window of this worker's sorted misses in flight. Use only
++            // the exact spans we will read. The normal pread remains authoritative
++            // even if the filesystem declines an advisory request.
++            constexpr int64_t depth = 8;
++            const int64_t end = std::min(c, ng);
++            const bool ahead = end - a >= 2 * depth && qtype_ == kIq4nl && !engram_nocache();
++            auto advise = [&](int64_t j) {
++                const auto & g = bp->groups[(size_t) j];
++                const auto & table = tables_[(size_t) g.e];
++                if (!table.rm_w) (void) ds41_sys::posix_fadvise(table.fd_w, g.off_w, g.len_w, POSIX_FADV_WILLNEED);
++            };
++            if (ahead) for (int64_t j = a; j < a + depth; ++j) advise(j);
++#endif
+             for (int64_t g = a; g < c; ++g) {
+                 if (g >= ng) {                       // a chunk of in-RAM rows: dequantize into the first slot, copy to the rest
+                     const size_t h0 = (size_t) (g - ng) * HIT_CHUNK, h1 = std::min(bp->hits.size(), h0 + HIT_CHUNK);
+@@ -1032,6 +1072,9 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start_ids(std::vector<int64_t> &
+                 }
+                 const ReadGroup & G = bp->groups[(size_t) g];
+                 const Table & T = tables_[(size_t) G.e];
++#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
++                if (ahead && g + depth < end) advise(g + depth);
++#endif
+                 if (G.len_w > sizeof bw || G.len_s > sizeof bs ||
+                     tread(T.fd_w, T.rm_w, bw, G.len_w, G.off_w) != (ssize_t) G.len_w ||
+                     (G.len_s && tread(T.fd_s, T.rm_s, bs, G.len_s, G.off_s) != (ssize_t) G.len_s)) { bp->bad.fetch_add(1); continue; }
+@@ -1064,10 +1107,19 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start_ids(std::vector<int64_t> &
+                 }
+             }
+         };
+-        t->fn = [read_range, bp, first](int64_t a, int64_t c) {
+-            // Keep the original ranges. A range spanning both tables
+-            // acknowledges its first-table groups only on full return.
+-            try { read_range(a, c); }
++        t->fn = [read_range, bp, first, first_end, ng](int64_t a, int64_t c) {
++            // Partition [a,c) only at the two boundaries. Keep each disk
++            // range contiguous, and acknowledge the prefix on full return.
++            try {
++                if (first <= first_end) {
++                    read_range(a, c);
++                } else {
++                    if (a < first_end) read_range(a, std::min(c, first_end));
++                    if (a < first && c > first_end)
++                        read_range(ng + std::max(a, first_end) - first_end, ng + std::min(c, first) - first_end);
++                    if (c > first) read_range(first_end + std::max(a, first) - first, first_end + c - first);
++                }
++            }
+             catch (...) { bp->bad.fetch_add(1); }
+             if (a < first) {
+                 const int64_t k = std::min(c, first) - a;
+-- 
+2.53.0
+
