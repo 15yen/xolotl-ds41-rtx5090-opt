@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Wed, 30 Dec 2026 23:40:16 +0900
+Subject: [PATCH 17/22] opt(tokenizer): reuse repeated text between numbers
+
+---
+ tools/strata_tokenizer.py | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/tools/strata_tokenizer.py b/tools/strata_tokenizer.py
+index 9c5b32b3c..5977df8b1 100644
+--- a/tools/strata_tokenizer.py
++++ b/tools/strata_tokenizer.py
+@@ -284,6 +284,9 @@ class Tokenizer:
+             raise ValueError("unknown pre-tokenizer %r (known: %s, deepseek*)"
+                              % (pre, ", ".join(sorted(PRE_PATTERNS))))
+         self._pre_res = [regex.compile(p) for p in pats]
++        # Capturing split emits both matches and the gaps between them.
++        # All three JoyAI patterns are nonempty and have no captures.
++        self._joy_split = tuple(regex.compile("(" + p + ")").split for p in pats) if pats is JOYAI_LLM_PATTERNS else None
+         self._split = self._pre_split
+         self.ignore_merges = pre in IGNORE_MERGES
+ 
+@@ -431,6 +434,28 @@ class Tokenizer:
+     def _pre_split(self, text: str) -> list[str]:
+         """The pre-tokenizer pieces of `text`: each pattern in `_pre_res` splits the pieces the patterns before
+         it left, exactly as llama.cpp's `unicode_regex_split` refines `bpe_offsets` one regex at a time."""
++        if self._joy_split and len(text) >= 256:
++            numbers, cjk, words = self._joy_split
++            out = []
++            memo = {}
++            # Each numeric match and each gap is independent. Repeated
++            # gaps are common in source code, tables and numbered lines.
++            # Keep this cache local to one plain segment.
++            for i, part in enumerate(numbers(text)):
++                if not part:
++                    continue
++                if len(part) == 1 or (i % 2 and part.isascii()):
++                    # ASCII digits survive both remaining patterns intact.
++                    out.append(part)
++                    continue
++                pieces = memo.get(part)
++                if pieces is None:
++                    spans = (part,) if part.isascii() else cjk(part)
++                    pieces = [w for span in spans if span for w in words(span) if w]
++                    if len(memo) < 4096 and len(part) <= 1024:
++                        memo[part] = pieces
++                out.extend(pieces)
++            return out
+         spans = [(0, len(text))]
+         for pat in self._pre_res:
+             nxt: list[tuple[int, int]] = []
+-- 
+2.53.0
+

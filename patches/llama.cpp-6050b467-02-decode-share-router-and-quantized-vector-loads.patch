@@ -1,0 +1,730 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 700446438..cd6770ed3 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4140,6 +4140,45 @@ static bool ggml_cuda_try_fuse_oa(ggml_backend_cuda_context & ctx, ggml_cgraph *
+     return true;
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++static bool ggml_cuda_try_fuse_ds41_router(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
++    if (i + 1 >= graph->n_nodes || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
++        return false;
++    }
++    ggml_tensor * cast = graph->nodes[i], * dst = graph->nodes[i + 1];
++    const ggml_tensor * w = cast->src[0], * y = dst->src[1];
++    // ggml_cast records itself as src[1]. Two uses mean this self-reference
++    // and the adjacent matrix product. Do not discard a visible conversion.
++    if (!w || w->type != GGML_TYPE_BF16 || cast->type != GGML_TYPE_F32 ||
++        dst->op != GGML_OP_MUL_MAT || dst->src[0] != cast || !y || dst->view_src ||
++        !(dst->flags & GGML_TENSOR_FLAG_COMPUTE) || (cast->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_PARAM)) ||
++        !ggml_node_has_n_uses(graph, i, 2) || w->op != GGML_OP_NONE || w->view_src ||
++        w->ne[0] != 5120 || w->ne[1] != 384 || y->ne[1] < 4 || y->ne[1] > 6 || uintptr_t(w->data) % 8) {
++        return false;
++    }
++    const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
++    const ggml_tensor * tensors[] = { w, y, cast, dst };
++    for (const auto * t : tensors) {
++        if (!t->data || !t->buffer || t->buffer->buft != buft) return false;
++    }
++    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
++        const uintptr_t lo = uintptr_t(a->data), hi = uintptr_t(b->data);
++        return lo <= hi ? hi-lo < ggml_nbytes(a) : lo-hi < ggml_nbytes(b);
++    };
++    if (ggml_backend_buffer_get_usage(cast->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
++        ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
++        overlaps(cast, w) || overlaps(cast, y) || overlaps(cast, dst) || overlaps(dst, w) || overlaps(dst, y)) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    const int warp = ggml_cuda_info().devices[ctx.device].warp_size;
++    return !ggml_cuda_op_mul_mat_use_fwht(dst) &&
++           !ggml_cuda_should_use_mmvf(cast->type, cc, warp, cast->ne, cast->nb, y->ne[1]) &&
++           ggml_cuda_should_use_mmf(cast->type, cc, warp, cast->ne, cast->nb, y->ne[1], false) &&
++           ggml_cuda_ds41_router(ctx, cast, dst);
++}
++#endif
++
+ // try and fuse nodes and return the number of nodes to skip
+ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+ 
+@@ -4166,6 +4205,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+     }
+ #endif
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (node->op == GGML_OP_CPY && node->src[1] == node && ggml_cuda_try_fuse_ds41_router(*cuda_ctx, cgraph, i)) {
++        CUDA_CHECK(cudaGetLastError());
++        return 1;
++    }
++#endif
++
+     if (node->op == GGML_OP_DSV41_FAKE_QUANT && ggml_cuda_try_fuse_oa(*cuda_ctx, cgraph, i)) {
+         return 3;
+     }
+diff --git a/ggml/src/ggml-cuda/mmf.cu b/ggml/src/ggml-cuda/mmf.cu
+index 5566b5e54..8ca652dac 100644
+--- a/ggml/src/ggml-cuda/mmf.cu
++++ b/ggml/src/ggml-cuda/mmf.cu
+@@ -11,8 +11,8 @@ static __forceinline__ int mmf_get_rows_per_block(const int cc) {
+ }
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+-// DS41: retain the BF16->F32 graph copy, the original F32 MMA operands,
+-// the eight K stripes and their reduction order. Only split the 32 rows.
++// DS41 router. Both paths retain the original F32 MMA operands, the
++// eight K stripes and their reduction order.
+ static bool ds41_router_mmf_eligible(const ggml_backend_cuda_context & ctx,
+         const ggml_tensor * x, const ggml_tensor * y, const ggml_tensor * ids,
+         const ggml_tensor * dst, int cc, int rows_per_block) {
+@@ -36,10 +36,11 @@ static bool ds41_router_mmf_eligible(const ggml_backend_cuda_context & ctx,
+            ggml_are_same_shape(x, x->src[0]) && ggml_is_contiguous(x->src[0]);
+ }
+ 
+-template <int N>
++template <int N, bool FUSED = false>
+ __launch_bounds__(256, 1)
+ static __global__ void ds41_router_mmf_f32(
+-        const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst) {
++        const std::conditional_t<FUSED, nv_bfloat16, float> * __restrict__ x,
++        const float * __restrict__ y, float * __restrict__ dst) {
+ #if defined(AMPERE_MMA_AVAILABLE)
+     static_assert(N >= 4 && N <= 6, "router width");
+     static_assert(ggml_cuda_get_physical_warp_size() == 32 && mmf_get_padding() == 4, "router layout");
+@@ -49,25 +50,36 @@ static __global__ void ds41_router_mmf_f32(
+     constexpr int K = 5120;
+     constexpr int M = 384;
+     const int lane = threadIdx.x;
+-    const int warp = threadIdx.y;
++    // A fused CTA covers one of the original eight K stripes.
++    const int warp = FUSED ? blockIdx.y : threadIdx.y;
+     const int row0 = rows*blockIdx.x;
+     const int i = lane / 8;
+     const int col = 4*(lane % 8);
+ 
+-    // Each lane copies four consecutive F32 elements per 16-byte transfer.
++    // Each lane copies four consecutive elements, widening BF16 before MMA.
+     // A and B have separate storage, so a single pair of warp barriers
+     // protects all loads and reuse of this warp's tile on each iteration.
+-    __shared__ __align__(16) float scratch[nw*(rows + 8)*stride];
+-    float * const a = scratch + warp*(rows + 8)*stride;
++    __shared__ __align__(16) float scratch[(FUSED ? 1 : nw)*(rows + 8)*stride];
++    float * const a = scratch + threadIdx.y*(rows + 8)*stride;
+     float * const b = a + rows*stride;
+     tile<16, 8, float> acc;
+ 
+-#pragma unroll 2
++    constexpr int steps = FUSED ? K/(nw*32) : 2;
++#pragma unroll steps
+     for (int k = warp*32; k < K; k += nw*32) {
+         float4 ax[4], by[2];
+ #pragma unroll
+         for (int r = 0; r < 4; ++r) {
+-            ggml_cuda_memcpy_1<16>(ax + r, x + (row0 + 4*r + i)*K + k + col);
++            const auto * p = x + (row0 + 4*r + i)*K + k + col;
++            if constexpr (FUSED) {
++                struct alignas(8) pack { nv_bfloat16 v[4]; } t;
++                ggml_cuda_memcpy_1<8>(&t, p);
++                // Same conversions as cpy_router_bf16_f32. B stays in F32.
++                ax[r] = make_float4(ggml_cuda_cast<float>(t.v[0]), ggml_cuda_cast<float>(t.v[1]),
++                                    ggml_cuda_cast<float>(t.v[2]), ggml_cuda_cast<float>(t.v[3]));
++            } else {
++                ggml_cuda_memcpy_1<16>(ax + r, p);
++            }
+         }
+ #pragma unroll
+         for (int r = 0; r < 2; ++r) {
+@@ -98,6 +110,16 @@ static __global__ void ds41_router_mmf_f32(
+         }
+     }
+ 
++    if constexpr (FUSED) {
++#pragma unroll
++        for (int l = 0; l < acc.ne; ++l) {
++            if (acc.get_j(l) < N) {
++                dst[(warp*N + acc.get_j(l))*M + row0 + acc.get_i(l)] = acc.x[l];
++            }
++        }
++        return;
++    }
++
+     // All warps must finish reading A and B before reusing scratch.
+     // Each (output column, stripe, row) is written by exactly one lane.
+     __syncthreads();
+@@ -123,6 +145,44 @@ static __global__ void ds41_router_mmf_f32(
+ #endif
+ }
+ 
++// The private cast's F32 buffer holds at most 8*6*384 partial sums.
++// Finish them in the same stripe order as ds41_router_mmf_f32.
++template<int N>
++static __global__ void ds41_router_reduce(const float * __restrict__ partials, float * __restrict__ dst) {
++    const int i = blockIdx.x*blockDim.x + threadIdx.x;
++    float sum = 0.0f;
++#pragma unroll
++    for (int w = 0; w < 8; ++w) sum += partials[w*N*384 + i];
++    dst[i] = sum;
++}
++
++template<int N>
++static void ds41_router_launch(cudaStream_t stream, const nv_bfloat16 * x,
++                                const float * y, float * partials, float * dst) {
++    static_assert(8*N <= 5120 && (N*384)%128 == 0, "router scratch and reduction");
++    ds41_router_mmf_f32<N, true><<<dim3(24,8), 32, 0, stream>>>(x, y, partials);
++    ds41_router_reduce<N><<<N*384/128, 128, 0, stream>>>(partials, dst);
++}
++
++bool ggml_cuda_ds41_router(ggml_backend_cuda_context & ctx, ggml_tensor * cast, ggml_tensor * dst) {
++    const auto * y = dst->src[1];
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    if (!y || !ds41_router_mmf_eligible(ctx, cast, y, nullptr, dst, cc, mmf_get_rows_per_block(cc))) {
++        return false;
++    }
++    const auto * x = static_cast<const nv_bfloat16 *>(cast->src[0]->data);
++    const auto * input = static_cast<const float *>(y->data);
++    auto * partials = static_cast<float *>(cast->data);
++    auto * out = static_cast<float *>(dst->data);
++    switch (y->ne[1]) {
++        case 4: ds41_router_launch<4>(ctx.stream(), x, input, partials, out); break;
++        case 5: ds41_router_launch<5>(ctx.stream(), x, input, partials, out); break;
++        case 6: ds41_router_launch<6>(ctx.stream(), x, input, partials, out); break;
++        default: return false;
++    }
++    return true;
++}
++
+ // DS41 projection: split the original 32 rows into independent MMA tiles.
+ // Keep the eight K stripes, operand conversion and F32 reduction in their original order.
+ template<typename T>
+diff --git a/ggml/src/ggml-cuda/mmf.cuh b/ggml/src/ggml-cuda/mmf.cuh
+index 429c8874c..cc65e38e4 100644
+--- a/ggml/src/ggml-cuda/mmf.cuh
++++ b/ggml/src/ggml-cuda/mmf.cuh
+@@ -43,6 +43,10 @@ struct mmf_ids_data {
+ 
+ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++bool ggml_cuda_ds41_router(ggml_backend_cuda_context & ctx, ggml_tensor * cast, ggml_tensor * dst);
++#endif
++
+ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * scr0_ne, const size_t * src0_nb, const int src1_ncols, bool mul_mat_id);
+ 
+ template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool has_ids>
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index 227fc5796..faf726c22 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -553,6 +553,51 @@ static __global__ void ds41_markov_bf16(
+     value = warp_reduce_sum<32>(value);
+     if (lane == 0) dst[row] = value + bias[row];
+ }
++
++// For two or three tokens, DS41 exposes one column per channel.
++// Load each pair of BF16 weights once and use the same FP32 accumulation
++// and two 32-lane reductions for each independent channel.
++template<int N>
++__launch_bounds__(256, 1)
++static __global__ void ds41_router_mmvf(
++        const nv_bfloat16 * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst) {
++    constexpr int k = 5120, m = 384;
++    const int tid = threadIdx.x, lane = tid%32, warp = tid/32;
++    const int row = blockIdx.x;
++    __shared__ float part[N][8];
++    float sum[N] = {};
++    const auto * x2 = reinterpret_cast<const nv_bfloat162 *>(x) + row*(k/2);
++    const auto * y2 = reinterpret_cast<const float2 *>(y);
++    ggml_cuda_pdl_sync();
++#pragma unroll 5
++    for (int col = tid; col < k/2; col += 256) {
++        const nv_bfloat162 a = x2[col];
++#pragma unroll
++        for (int j = 0; j < N; ++j) {
++            const float2 b = y2[j*(k/2) + col];
++            ggml_cuda_mad(sum[j], a.x, b.x);
++            ggml_cuda_mad(sum[j], a.y, b.y);
++        }
++    }
++    ggml_cuda_pdl_lc();
++#pragma unroll
++    for (int j = 0; j < N; ++j) {
++        const float v = warp_reduce_sum<32>(sum[j]);
++        if (lane == 0) {
++            part[j][warp] = v;
++        }
++    }
++    __syncthreads();
++    // Each warp keeps lane zero, including the same twenty-four zeros
++    // in the final reduction as mul_mat_vec_f<..., 1, 256>.
++    if (warp < N) {
++        const float v = warp_reduce_sum<32>(lane < 8 ? part[warp][lane] : 0.0f);
++        if (lane == 0) {
++            dst[warp*m + row] = v;
++        }
++    }
++}
++
+ #endif
+ 
+ template <typename T, typename type_acc, int ncols_dst, bool is_multi_token_id = false>
+@@ -596,6 +641,22 @@ void launch_mul_mat_vec_f_cuda(
+     if constexpr (std::is_same_v<T, nv_bfloat16> && std::is_same_v<type_acc, float> &&
+                   ncols_dst == 1 && !is_multi_token_id) {
+         const int cc = ggml_cuda_info().devices[device].cc;
++        if (cc == GGML_CUDA_CC_BLACKWELL && ggml_cuda_highest_compiled_arch(cc) == cc &&
++            warp_size == 32 && block_size_best == 256 && ncols == 5120 && nrows == 384 &&
++            nchannels_x == 1 && nchannels_y == nchannels_dst && nchannels_dst >= 1 && nchannels_dst <= 3 &&
++            nsamples_x == 1 && nsamples_dst == 1 && nsamples_or_ntokens == 1 &&
++            stride_row == ncols && stride_channel_y == ncols && stride_channel_dst == nrows &&
++            !ids && !has_fusion && !fusion.x_scale && !fusion.gate_scale &&
++            !fusion.shared_up && !fusion.shared_gate && !fusion.shared_dst &&
++            uintptr_t(x)%4 == 0 && uintptr_t(y)%8 == 0) {
++            const ggml_cuda_kernel_launch_params params = {dim3(384), dim3(256), 0, stream};
++            switch (nchannels_dst) {
++                case 1: ggml_cuda_kernel_launch(ds41_router_mmvf<1>, params, x, y, dst); break;
++                case 2: ggml_cuda_kernel_launch(ds41_router_mmvf<2>, params, x, y, dst); break;
++                case 3: ggml_cuda_kernel_launch(ds41_router_mmvf<3>, params, x, y, dst); break;
++            }
++            return;
++        }
+         if (cc == GGML_CUDA_CC_BLACKWELL && ggml_cuda_highest_compiled_arch(cc) == cc &&
+             warp_size == 32 && block_size_best == 128 && ncols == 256 && nrows == 129280 &&
+             nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 &&
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index f6626039e..3fc1ac5c9 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -3,7 +3,9 @@
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
+ 
++#include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <type_traits>
+ 
+ // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
+@@ -1115,25 +1117,87 @@ static void mul_mat_vec_q_moe_launch(
+ }
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// DS41 Q5_K uses a private staging buffer. Store the same Q8_1 bytes
++// in the order consumed by one lane. Two neighboring 32-value blocks
++// give four int4s, each holding the same four words as vec_dot_q5_K_q8_1.
++// That dot only needs d. Round through half as before, once per block.
++template<int K>
++struct ds41_q5_input {
++    int4 word[K/16];
++    float2 scale[K/64];
++};
++
++template<int K>
++static __global__ void ds41_q5_prepare(const float * __restrict__ x, void * vy) {
++    static_assert(K % 256 == 0 && sizeof(ds41_q5_input<K>) == K/32*sizeof(block_q8_1));
++    ggml_cuda_pdl_lc();
++    const int k = blockIdx.x*blockDim.x + threadIdx.x;
++    const int j = blockIdx.y;
++    auto & y = static_cast<ds41_q5_input<K> *>(vy)[j];
++    ggml_cuda_pdl_sync();
++    const float v = x[j*K + k];
++    const float amax = warp_reduce_max<32>(fabsf(v));
++    const float d = amax / 127.0f;
++    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
++    const int group = (k/64)*4 + (k/4)%4;
++    reinterpret_cast<int8_t *>(&y.word[group])[4*((k/16)%4) + k%4] = q;
++    if (k%32 == 0) {
++        reinterpret_cast<float *>(y.scale)[k/32] = __half2float(__float2half(d));
++    }
++}
++
++template<int K>
++static __device__ __forceinline__ float ds41_q5_dot(const void * vx, const void * vy,
++        int row, int col, int bx, int lane) {
++    const auto & y = static_cast<const ds41_q5_input<K> *>(vy)[col];
++    const int4 q8 = y.word[bx*16 + lane];
++    const float2 d = y.scale[bx*4 + lane/4];
++    const int u[4] = {q8.x, q8.y, q8.z, q8.w};
++    const float d8[2] = {d.x, d.y};
++
++    // A 16-byte load covers dm and all twelve scale bytes.
++    static_assert(sizeof(block_q5_K) == 176 && offsetof(block_q5_K, qh) == 16);
++    const auto * b = static_cast<const block_q5_K *>(vx) + (row*(K/QK_K) + bx);
++    const uint4 v = *reinterpret_cast<const uint4 *>(b);
++    const int l = lane%4, t = lane/4, sh = (t & 1)*16;
++    const uint32_t s = v.y >> sh, m = v.z >> sh, high = v.w >> sh;
++    // A mask keeps the pair of scales branchless, as in vec_dot_q5_K_q8_1.
++    const uint32_t mask = -(uint32_t)(t >= 2);
++    const uint32_t sc = (s & 0x3f3f & ~mask) | (((high & 0x0f0f) | ((s & 0xc0c0) >> 2)) & mask);
++    const uint32_t sm = (m & 0x3f3f & ~mask) | ((((high >> 4) & 0x0f0f) | ((m & 0xc0c0) >> 2)) & mask);
++    const auto * h = reinterpret_cast<const int *>(b->qh) + l;
++    const auto * q = reinterpret_cast<const int *>(b->qs) + 8*t + l;
++    const int vl[2] = {q[0], q[4]};
++    const int vh[2] = {h[0] >> (2*t), h[4] >> (2*t)};
++    half2 dm;
++    memcpy(&dm, &v.x, sizeof(dm));
++    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, reinterpret_cast<const uint8_t *>(&sc),
++                                        reinterpret_cast<const uint8_t *>(&sm), dm, d8);
++}
++
+ // The two short projections have 5 or 9 blocks per row. Launch one
+ // warp per pair, then reconstruct the generic MMVQ reduction tree.
+ // Longer rows retain the stock warp count and use constant strides.
+-template<int K, int N>
++template<int K, int N, bool PACKED = false>
+ struct ds41_q5_layout {
+-    static_assert((K == 1280 || K == 2304 || K == 5120 || K == 8192) && N >= 2 && N <= 6);
++    static_assert((K == 1280 || K == 2304 || K == 5120 || K == 8192) && N >= 1 && N <= 6);
+     static_assert(QK_K == 256 && QI5_K == 32 && VDR_Q5_K_Q8_1_MMVQ == 2 && QK8_1 == 32);
+     static constexpr int m = K == 1280 ? 32768 : K == 5120 ? 2304 : 5120;
+-    static constexpr int rows = K == 1280 ? 4 : K == 2304 ? (N <= 4 ? 2 : 4) :
+-                                K == 5120 ? (N <= 4 ? 1 : 2) : (N == 4 || N == 5 ? 4 : 2);
++    static constexpr int original_rows = K == 1280 ? 4 : K == 2304 ? (N <= 4 ? 2 : 4) :
++                                         K == 5120 ? (N <= 4 ? 1 : 2) : (N == 4 || N == 5 ? 4 : 2);
++    static constexpr int packed_rows = K == 1280 && N >= 5 ? 4 :
++                                       K == 5120 && (N == 4 || N == 5) ? 1 :
++                                       K == 8192 && (N == 5 || N == 6) ? 4 : 2;
++    static constexpr int rows = PACKED ? packed_rows : original_rows;
+     static constexpr int nw = calc_nwarps(GGML_TYPE_Q5_K, N, MMVQ_PARAMETERS_GENERIC);
+     static constexpr int warps = K % 512 ? K/512 + 1 : nw;
+     static_assert(m % rows == 0 && nw >= 2);
+ };
+ 
+-template<int K, int N>
+-__launch_bounds__((32 * ds41_q5_layout<K, N>::warps), 1)
++template<int K, int N, bool PACKED = false>
++__launch_bounds__((32 * ds41_q5_layout<K, N, PACKED>::warps), 1)
+ static __global__ void ds41_q5_multi(const void * vx, const void * vy, float * dst) {
+-    using layout = ds41_q5_layout<K, N>;
++    using layout = ds41_q5_layout<K, N, PACKED>;
+     constexpr int nb = K/QK_K, nw = layout::nw, warps = layout::warps, rows = layout::rows;
+     constexpr int sy = GGML_PAD(K, MATRIX_ROW_PADDING)/QK8_1;
+     const int lane = threadIdx.x, warp = threadIdx.y;
+@@ -1143,23 +1207,43 @@ static __global__ void ds41_q5_multi(const void * vx, const void * vy, float * d
+     __shared__ float part[warps-1][N][rows][32];
+ 
+     ggml_cuda_pdl_sync();
+-#pragma unroll 1
+-    for (int bx = 2*warp + lane/16; bx < nb; bx += 2*warps) {
++    if (PACKED && nb%2 && warp == warps-1) {
++        // The last block of each short row needs 16 lanes. Complete
++        // two rows at once and publish both to their original slots.
++        static_assert(!PACKED || nb%2 == 0 || rows%2 == 0);
+ #pragma unroll
+         for (int j = 0; j < N; ++j) {
+ #pragma unroll
+-            for (int i = 0; i < rows; ++i) {
+-                dot[j][i] += vec_dot_q5_K_q8_1(vx, (const block_q8_1 *) vy + j*sy + bx*(QK_K/QK8_1),
+-                                                  (row + i)*nb + bx, qs);
++            for (int r = 0; r < rows; r += 2) {
++                const int i = r + lane/16;
++                float v = 0.0f;
++                v += ds41_q5_dot<K>(vx, vy, row + i, j, nb - 1, lane%16);
++                part[warp-1][j][i][lane%16] = v;
+             }
+         }
+-    }
+-    if (warp > 0) {
++    } else {
++#pragma unroll 1
++        for (int bx = 2*warp + lane/16; bx < nb; bx += 2*warps) {
+ #pragma unroll
+-        for (int j = 0; j < N; ++j) {
++            for (int j = 0; j < N; ++j) {
++#pragma unroll
++                for (int i = 0; i < rows; ++i) {
++                    if constexpr (PACKED) {
++                        dot[j][i] += ds41_q5_dot<K>(vx, vy, row + i, j, bx, lane%16);
++                    } else {
++                        dot[j][i] += vec_dot_q5_K_q8_1(vx, (const block_q8_1 *) vy + j*sy + bx*(QK_K/QK8_1),
++                                                       (row + i)*nb + bx, qs);
++                    }
++                }
++            }
++        }
++        if (warp > 0) {
++#pragma unroll
++            for (int j = 0; j < N; ++j) {
+ #pragma unroll
+-            for (int i = 0; i < rows; ++i) {
+-                part[warp-1][j][i][lane] = dot[j][i];
++                for (int i = 0; i < rows; ++i) {
++                    part[warp-1][j][i][lane] = dot[j][i];
++                }
+             }
+         }
+     }
+@@ -1185,34 +1269,138 @@ static __global__ void ds41_q5_multi(const void * vx, const void * vy, float * d
+                 sum = w == 0 ? local : sum + local;
+             }
+             const float result = warp_reduce_sum<32>(sum);
+-            // Keep the original two-row kernel's output lane, including
+-            // when one or four output rows are computed per block.
+-            if (lane == ((row + i) & 1)) {
++            // The generic one-column kernel emits lane zero. Wider
++            // projections keep the original two-row kernel's output lane.
++            if (lane == (N == 1 ? 0 : (row + i) & 1)) {
+                 dst[j*layout::m + row + i] = result;
+             }
+         }
+     }
+ }
+ 
+-template<int K, int N>
++template<int K, int N, bool PACKED = false>
+ static void ds41_q5_launch(const void * vx, const void * vy, float * dst, cudaStream_t stream) {
+-    using layout = ds41_q5_layout<K, N>;
+-    static_assert(calc_rows_per_block(GGML_TYPE_Q5_K, N, MMVQ_PARAMETERS_GENERIC, false, layout::nw) == 2);
++    using layout = ds41_q5_layout<K, N, PACKED>;
++    static_assert(calc_rows_per_block(GGML_TYPE_Q5_K, N, MMVQ_PARAMETERS_GENERIC, false, layout::nw) == (N == 1 ? 1 : 2));
+     const ggml_cuda_kernel_launch_params params(dim3(layout::m/layout::rows), dim3(32, layout::warps), 0, stream);
+-    ggml_cuda_kernel_launch(ds41_q5_multi<K, N>, params, vx, vy, dst);
++    ggml_cuda_kernel_launch(ds41_q5_multi<K, N, PACKED>, params, vx, vy, dst);
+ }
+ 
+-template<int K>
++template<int K, bool PACKED = false>
+ static void ds41_q5_switch(int n, const void * vx, const void * vy, float * dst, cudaStream_t stream) {
++    if constexpr (PACKED && (K == 2304 || K == 5120)) {
++        if (n == 1) {
++            return ds41_q5_launch<K, 1, true>(vx, vy, dst, stream);
++        }
++    }
+     switch (n) {
+-        case 2: return ds41_q5_launch<K, 2>(vx, vy, dst, stream);
+-        case 3: return ds41_q5_launch<K, 3>(vx, vy, dst, stream);
+-        case 4: return ds41_q5_launch<K, 4>(vx, vy, dst, stream);
+-        case 5: return ds41_q5_launch<K, 5>(vx, vy, dst, stream);
+-        case 6: return ds41_q5_launch<K, 6>(vx, vy, dst, stream);
++        case 2: return ds41_q5_launch<K, 2, PACKED>(vx, vy, dst, stream);
++        case 3: return ds41_q5_launch<K, 3, PACKED>(vx, vy, dst, stream);
++        case 4: return ds41_q5_launch<K, 4, PACKED>(vx, vy, dst, stream);
++        case 5: return ds41_q5_launch<K, 5, PACKED>(vx, vy, dst, stream);
++        case 6: return ds41_q5_launch<K, 6, PACKED>(vx, vy, dst, stream);
+         default: GGML_ABORT("unsupported DS41 Q5_K width");
+     }
+ }
++
++template<int K>
++static void ds41_q5_direct(int n, const void * vx, const float * x, void * q, float * dst, cudaStream_t stream) {
++    const ggml_cuda_kernel_launch_params params(dim3(K/256, n), dim3(256), 0, stream);
++    ggml_cuda_kernel_launch(ds41_q5_prepare<K>, params, x, q);
++    ds41_q5_switch<K, true>(n, vx, q, dst, stream);
++}
++
++// Q6_K consumes pairs of Q8 blocks separated by 32 elements, with two
++// adjacent words per block. The scratch size is the same as for Q5_K.
++using ds41_q6_input = ds41_q5_input<5120>;
++
++static __global__ void ds41_q6_prepare(const float * __restrict__ x, void * out) {
++    static_assert(sizeof(ds41_q6_input) == (5120/32)*sizeof(block_q8_1));
++    ggml_cuda_pdl_lc();
++    const int k = blockIdx.x*256 + threadIdx.x;
++    const int row = blockIdx.y;
++    auto & y = static_cast<ds41_q6_input *>(out)[row];
++    ggml_cuda_pdl_sync();
++    const float a = x[row*5120 + k];
++    const float amax = warp_reduce_max<32>(fabsf(a));
++    const float d = amax / 127.0f;
++    const int8_t q = amax == 0.0f ? 0 : roundf(a / d);
++    const int pair = (k/128)*2 + (k/32)%2;
++    const int group = pair*4 + (k/8)%4;
++    reinterpret_cast<int8_t *>(&y.word[group])[8*((k/64)%2) + k%8] = q;
++    if (k%32 == 0) {
++        reinterpret_cast<float *>(y.scale)[2*pair + (k/64)%2] = __half2float(__float2half(d));
++    }
++}
++
++static __device__ __forceinline__ float ds41_q6_dot(
++        const void * vx, const void * vy, int row, int col, int bx, int l) {
++    static_assert(QK_K == 256 && QI6_K == 32 && VDR_Q6_K_Q8_1_MMVQ == 2 && QK8_1 == 32);
++    const auto * x = static_cast<const block_q6_K *>(vx) + (20*row + bx);
++    const auto & y = static_cast<const ds41_q6_input *>(vy)[col];
++    const int4 z = y.word[bx*16 + l];
++    const float2 t = y.scale[bx*4 + l/4];
++    const int u[4] = {z.x, z.y, z.z, z.w};
++    const float d[2] = {t.x, t.y};
++    const int hs = 8*(l/8) + 2*(l%4), sh = 2*((l/4)%2);
++    const int vl[2] = {get_int_b2(x->ql, 2*l), get_int_b2(x->ql, 2*l + 1)};
++    const int vh[2] = {get_int_b2(x->qh, hs) >> sh, get_int_b2(x->qh, hs+1) >> sh};
++    const int8_t * sc = x->scales + 8*(l/8) + (l%8)/2;
++    return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, sc, 1.0f, d);
++}
++
++template<int N>
++__launch_bounds__(320, 1)
++static __global__ void ds41_q6_multi(const void * vx, const void * vy, float * dst, int m) {
++    constexpr int nw = calc_nwarps(GGML_TYPE_Q6_K, N, MMVQ_PARAMETERS_GENERIC);
++    static_assert(nw == 2 || nw == 4);
++    const int lane = threadIdx.x, warp = threadIdx.y;
++    const int row = blockIdx.x;
++    const int first = 2*warp + lane/16;
++    const int emit = N == 1 ? 0 : row & 1;
++    __shared__ float part[10][N][32];
++    ggml_cuda_pdl_sync();
++    // Each of the ten warps evaluates two of the row's twenty blocks.
++    // Delay the final multiply so the original sequence of FMAs is kept.
++    __shared__ float scale[20];
++    if (lane%16 == 0) {
++        scale[first] = float(static_cast<const block_q6_K *>(vx)[row*20 + first].d);
++    }
++#pragma unroll 7
++    for (int j = 0; j < N; ++j) {
++        part[warp][j][lane] = ds41_q6_dot(vx, vy, row, j, first, lane%16);
++    }
++    __syncthreads();
++    if (warp >= N) return;
++    float sum = 0.0f;
++#pragma unroll
++    for (int w = 0; w < nw; ++w) {
++        float local = 0.0f;
++#pragma unroll
++        for (int p = w; p < 10; p += nw) {
++            local = __fmaf_rn(scale[2*p + lane/16], part[p][warp][lane], local);
++        }
++        sum = w == 0 ? local : sum + local;
++    }
++    const float result = warp_reduce_sum<32>(sum);
++    if (lane == emit) dst[warp*m + row] = result;
++}
++
++static void ds41_q6_direct(int m, int n, const void * vx, const float * x, void * q, float * dst, cudaStream_t stream) {
++    const ggml_cuda_kernel_launch_params params(dim3(5120/256, n), dim3(256), 0, stream);
++    ggml_cuda_kernel_launch(ds41_q6_prepare, params, x, q);
++    const ggml_cuda_kernel_launch_params dot(dim3(m), dim3(32, 10), 0, stream);
++    switch (n) {
++        case 1: return ggml_cuda_kernel_launch(ds41_q6_multi<1>, dot, vx, q, dst, m);
++        case 2: return ggml_cuda_kernel_launch(ds41_q6_multi<2>, dot, vx, q, dst, m);
++        case 3: return ggml_cuda_kernel_launch(ds41_q6_multi<3>, dot, vx, q, dst, m);
++        case 4: return ggml_cuda_kernel_launch(ds41_q6_multi<4>, dot, vx, q, dst, m);
++        case 5: return ggml_cuda_kernel_launch(ds41_q6_multi<5>, dot, vx, q, dst, m);
++        case 6: return ggml_cuda_kernel_launch(ds41_q6_multi<6>, dot, vx, q, dst, m);
++        case 7: return ggml_cuda_kernel_launch(ds41_q6_multi<7>, dot, vx, q, dst, m);
++        default: GGML_ABORT("unsupported DS41 Q6_K width");
++    }
++}
+ #endif
+ 
+ template <ggml_type type>
+@@ -1692,6 +1880,38 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    // Only a private, unshared quantization can change in-memory format.
++    // Other callers, including pre-quantized split-device rows, keep Q8_1.
++    const bool ds41_q6 = src0->type == GGML_TYPE_Q6_K && ne00 == 5120 &&
++                         (ne01 == 512 || ne01 == 1280) && ne11 >= 1 && ne11 <= 7;
++    if (!ids && !fusion && (ds41_q6 || (src0->type == GGML_TYPE_Q5_K && ne11 >= 1 && ne11 <= 6)) &&
++        ne00 == ne10 && ne0 == ne01 && ne1 == ne11 &&
++        ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_matrix(dst) &&
++        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++        uintptr_t(src0->data) % 16 == 0 && uintptr_t(src1_q8_1.get()) % 16 == 0 &&
++        ctx.device == ggml_cuda_get_device()) {
++        const auto & device = ggml_cuda_info().devices[ctx.device];
++        if (device.cc == GGML_CUDA_CC_BLACKWELL && device.warp_size == 32 &&
++            get_device_table_id(device.cc) == MMVQ_PARAMETERS_GENERIC) {
++            if (ds41_q6) {
++                return ds41_q6_direct(ne01, ne11, src0->data, src1_d, src1_q8_1.get(), dst_d, stream);
++            }
++            if (ne00 == 1280 && ne01 == ds41_q5_layout<1280, 2>::m && ne11 >= 2) {
++                return ds41_q5_direct<1280>(ne11, src0->data, src1_d, src1_q8_1.get(), dst_d, stream);
++            }
++            if (ne00 == 2304 && ne01 == ds41_q5_layout<2304, 2>::m) {
++                return ds41_q5_direct<2304>(ne11, src0->data, src1_d, src1_q8_1.get(), dst_d, stream);
++            }
++            if (ne00 == 5120 && ne01 == ds41_q5_layout<5120, 2>::m) {
++                return ds41_q5_direct<5120>(ne11, src0->data, src1_d, src1_q8_1.get(), dst_d, stream);
++            }
++            if (ne00 == 8192 && ne01 == ds41_q5_layout<8192, 2>::m && ne11 >= 2) {
++                return ds41_q5_direct<8192>(ne11, src0->data, src1_d, src1_q8_1.get(), dst_d, stream);
++            }
++        }
++    }
++#endif
+     {
+         const int64_t s11 = src1->nb[1] / ts_src1;
+         const int64_t s12 = src1->nb[2] / ts_src1;
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index 9d35e34ac..fd7aafe77 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -406,6 +406,51 @@ static void group_norm_f32_cuda(
+     }
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// Small DS41 RMSNorm rows with a broadcast weight. Start reading the
++// weight before reducing. Each thread owns the same one or two float4s
++// as the 1024-thread vector kernel, including for in-place normalization.
++__launch_bounds__(1024, 1)
++static __global__ void ds41_rms_weight(
++        const float * x, float * dst, int ncols, float eps, const float * mul) {
++    ggml_cuda_pdl_lc();
++    constexpr int n4 = 5120/4;
++    const int tid = threadIdx.x;
++    const auto * in = reinterpret_cast<const float4 *>(x) + blockIdx.x*n4;
++    const auto * wt = reinterpret_cast<const float4 *>(mul);
++    auto * out = reinterpret_cast<float4 *>(dst) + blockIdx.x*n4;
++    __shared__ float group[32];
++    float4 val[2], weight[2];
++    float sum = 0.0f;
++    ggml_cuda_pdl_sync();
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        const int i = tid + j*1024;
++        if (i < n4) {
++            val[j] = in[i];
++            weight[j] = wt[i];
++            const float4 a = val[j];
++            // Keep the SM120 v7 contraction order. With just two vectors
++            // per lane the compiler can otherwise swap the first two terms.
++            float p = __fmul_rn(a.y, a.y);
++            p = __fmaf_rn(a.x, a.x, p);
++            p = __fmaf_rn(a.z, a.z, p);
++            sum += __fmaf_rn(a.w, a.w, p);
++        }
++    }
++    sum = block_reduce<block_reduce_method::SUM, 1024>(sum, group);
++    const float scale = rsqrtf(sum / ncols + eps);
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        const int i = tid + j*1024;
++        if (i < n4) {
++            const float4 a = val[j], b = weight[j];
++            out[i] = make_float4(scale*a.x*b.x, scale*a.y*b.y, scale*a.z*b.z, scale*a.w*b.w);
++        }
++    }
++}
++#endif
++
+ #define RMS_NORM_LAUNCH(BLOCK_SIZE, VPT, VEC) \
+     do { \
+         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
+@@ -447,6 +492,27 @@ static void rms_norm_f32_dispatch(
+             && ggml_cuda_is_aligned(add_t, 16);
+     }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if constexpr (!do_add && !do_scale) {
++        if (vec && ncols == (do_multiply ? 5120 : 20480) && blocks_num.x < 32 &&
++            nchannels == 1 && nsamples == 1 && stride_row == ncols &&
++            (!do_multiply || (mul_nrows_packed.z == 1 && mul_nchannels_packed.z == 1 && mul_nsamples_packed.z == 1))) {
++            const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
++            if (device.cc == GGML_CUDA_CC_BLACKWELL && device.warp_size == 32 &&
++                ggml_cuda_highest_compiled_arch(device.cc) == device.cc) {
++                if constexpr (do_multiply) {
++                    const ggml_cuda_kernel_launch_params params{ blocks_num, dim3(1024), 0, stream };
++                    ggml_cuda_kernel_launch(ds41_rms_weight, params, x, dst, ncols, eps, mul);
++                } else {
++                    // The long HC row has exactly twenty scalar values per lane.
++                    RMS_NORM_LAUNCH(1024, 20, false);
++                }
++                return;
++            }
++        }
++    }
++#endif
++
+     const int n4 = ncols / 4;
+     if (vec) {
+         if (n4 <= 32) {

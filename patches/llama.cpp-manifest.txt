@@ -2,5 +2,11 @@ base_repo: https://github.com/ggml-org/llama.cpp.git
 base_commit: 6050b467c07a95c7b87debd4ddac2f8ba8d9b807
 cumulative_patch: patches/llama.cpp-6050b467-full.patch
 sha256: b42b6e2377d9e4e0db81eba59168f5b0f4999ab688421c5c8709b7bbabc1aa27
-patched_tree: 28741e8d20826574cdeac450cea6149e9d28279c
+patch_01: patches/llama.cpp-6050b467-01-attention-reuse-keys-and-expand-selected-rows.patch
+sha256_01: 16a020be0e432e57bf462d7ff2e0e74be9baaf097ad0d2ccf9a1e40372ecfb38
+patch_02: patches/llama.cpp-6050b467-02-decode-share-router-and-quantized-vector-loads.patch
+sha256_02: ff7f734e02ceb142653558844d0307e8c51a276511200d90f22d5eda0e5a5f38
+patch_03: patches/llama.cpp-6050b467-03-prefill-tune-quantized-tiles-and-state-updates.patch
+sha256_03: 363a7fd96891f7b4fc899534f77896579cdad20db8215e3a2fe1116817e71078
+patched_tree: c634f6a8346bdde01abfe701f9c0353af1f69f3e
 apply_from_distribution_root: ./patches/apply-patches.sh --strict-base --with-llama-cpp Xolotl

@@ -201,8 +201,10 @@ for p in sorted(export_dir.glob("[0-9][0-9][0-9][0-9]-*.patch")):
     p.write_text("".join(out), encoding="utf-8", errors="surrogateescape")
 PY
 
-# Link verified companion llama.cpp patch into staging dir and generate staged apply-patches.sh
-ln -s "$LLAMA_PATCH_PATH" "$TMP_STAGE/$LLAMA_PATCH_NAME"
+# Keep the cumulative patch and its ordered follow-ups in the staged check.
+for p in "$SCRIPT_DIR"/llama.cpp-*.patch; do
+  ln -s "$p" "$TMP_STAGE/$(basename "$p")"
+done
 STAGED_APPLY="$TMP_STAGE/apply-patches.sh"
 cp -p "$APPLY_SCRIPT" "$STAGED_APPLY"
 
@@ -295,6 +297,11 @@ sha_lines = ["declare -A EXPECTED_SHA256=("]
 for p in series:
     sha_lines.append(f'  ["{p.name}"]="{sha256_file(p)}"')
 sha_lines.append(f'  ["{llama_name}"]="{actual_llama_sha}"')
+# --update-llama-sha only authorizes replacing the cumulative patch.
+# Keep the pinned follow-up hashes. The staged check verifies each file.
+for name, digest in re.findall(r'^  \["(llama\.cpp-[^"]+\.patch)"\]="([a-f0-9]{64})"$', text, re.M):
+    if name != llama_name:
+        sha_lines.append(f'  ["{name}"]="{digest}"')
 sha_lines.append(")")
 text, n_sha = re.subn(
     r"^declare -A EXPECTED_SHA256=\(\n.*?\n\)",

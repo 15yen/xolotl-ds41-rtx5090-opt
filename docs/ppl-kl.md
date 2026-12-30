@@ -1,4 +1,4 @@
-# Opt v7 · PPL / KL
+# Opt v8 · PPL / KL
 
 [English setup](../README.md) · [日本語の導入手順](README.ja.md) · [Fixed-input results](../README.md#fixed-input-accuracy) · [測定結果](README.ja.md#固定入力での数値精度)
 
@@ -59,12 +59,12 @@ The launcher uses dense q6_K and 0.85 GiB regrowth headroom. Empty `STRATA_SERVE
 
 ## Check the results / 結果の照合
 
-| Mode / モード | `--route-bias` | `--route-bias-file` | PPL (v6 = v7) | SHA-256 (FP32) |
+| Mode / モード | `--route-bias` | `--route-bias-file` | PPL (v7 = v8) | SHA-256 (FP32) |
 |---|---:|---:|---:|---|
 | default | 1 | 0.6 | 2.776391 | `032964218b04cc9298fc896509e8db725dbdd7b3f2ac12ef74548835f00be05b` |
 | fast | 0.5 | 0.3 | 2.632181 | `f3efa22ced86245040906ff6552907e6bb6547d96fa14ee9cf38dcd3edc4279a` |
 | exact | 0 | 0 | 2.612507 | `4bff94f416cef5d6950518e2070acbafb491332ba5e3a45d53b9b3020e6f40f4` |
 
-Compare the full-vocabulary SHA-256 for each mode with the value above and see the [fixed-input results](../README.md#fixed-input-accuracy). The reference was a saved **Opt v6** dump for that mode. In all three modes the mean KL divergence was 0 and Top-1 agreement was 100% between versions. Each dump has 3,476 rows of 129,280 FP32 logits. The published evaluation scores PPL, KL and Top-1 on the first 3,475 rows with next-token targets. The generic `compare --tokens` command uses those positions for PPL but includes the last row for KL and Top-1 agreement.
+Compare the full-vocabulary SHA-256 for each mode with the value above and see the [fixed-input results](../README.md#fixed-input-accuracy). We compared **Opt v7 and v8** in the same mode. In all three modes the mean KL divergence was 0 and Top-1 agreement was 100% between versions. Each dump has 3,476 rows of 129,280 FP32 logits. The published evaluation scores PPL, KL and Top-1 on the first 3,475 rows with next-token targets. The generic `compare --tokens` command uses those positions for PPL but includes the last row for KL and Top-1 agreement.
 
-全語彙の SHA-256 は上記のモード別の値と照合します。[固定入力での測定結果](README.ja.md#固定入力での数値精度)も参照してください。公開時は各モードをそれぞれ **Opt v6 の同モードの保存分**と比較しました。3モードともバージョン間の平均 KL は 0、Top-1 一致率は 100% です。ダンプは全3,476行×129,280語の FP32 で、公開した PPL・KL・Top-1 は次トークンがある先頭3,475行で採点しました。汎用の `compare --tokens` は PPL にこの3,475行を使い、KL と Top-1 一致率には最終行も含めます。
+全語彙の SHA-256 は上記のモード別の値と照合します。[固定入力での測定結果](README.ja.md#固定入力での数値精度)も参照してください。**Opt v7 と v8** を同じモード同士で比較しました。3モードともバージョン間の平均 KL は 0、Top-1 一致率は 100% です。ダンプは全3,476行×129,280語の FP32 で、公開した PPL・KL・Top-1 は次トークンがある先頭3,475行で採点しました。汎用の `compare --tokens` は PPL にこの3,475行を使い、KL と Top-1 一致率には最終行も含めます。

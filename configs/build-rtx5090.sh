@@ -37,9 +37,9 @@ llama_tree() (
 )
 tree=$(llama_tree)
 case "$tree" in
-  28741e8d20826574cdeac450cea6149e9d28279c) override=ON ;;
+  c634f6a8346bdde01abfe701f9c0353af1f69f3e) override=ON ;;
   d4f6424453e75c49e092fabe50e7c0c2bf9a9b39) override=OFF ;; # Original upstream patch set
-  *) echo "Error: unexpected llama.cpp source tree $tree. Check both patches." >&2; exit 1 ;;
+  *) echo "Error: unexpected llama.cpp source tree $tree. Check the base revision and all llama.cpp patches." >&2; exit 1 ;;
 esac
 echo "Verified llama.cpp tree $tree (STRATA_GGML_ALLOW_UNPATCHED=$override)"
 

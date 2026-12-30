@@ -24,6 +24,8 @@ export STRATA_EMBD_RAM="${STRATA_EMBD_RAM:-1}"
 export STRATA_ARENA_ALIGN="${STRATA_ARENA_ALIGN:-1}"
 export STRATA_ARENA_DEDUP="${STRATA_ARENA_DEDUP:-1}"
 export STRATA_ARENA_REBAL="${STRATA_ARENA_REBAL:-0}"
+# Leave STRATA_SEED_HOST_MIB unset for automatic copies (up to 2 GiB).
+# Set it to 0 to disable them or supply a positive MiB budget for rank-based copies.
 # Skip the top 1,650 never-evicted VRAM experts (~13.2 GiB) from the 72.5 GiB (Vision) / 73.5 GiB (Text)
 # pinned RAM arena (cgroup MemoryMax=89G, MemorySwapMax=0) so keep-cache's evictable VRAM tail (~900 slots)
 # stays backed by pinned RAM (protected in arena_victim) while promoting ~810 more hot NVMe experts into RAM.

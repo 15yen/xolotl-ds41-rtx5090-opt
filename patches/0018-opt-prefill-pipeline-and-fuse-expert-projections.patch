@@ -1,0 +1,593 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Wed, 30 Dec 2026 23:40:16 +0900
+Subject: [PATCH 18/22] opt(prefill): pipeline and fuse expert projections
+
+---
+ include/strata/prefill/mmq_short_rows.hpp |   7 +-
+ src/prefill/moe_mmq.cu                    | 396 +++++++++++++++++++++++++++---
+ tools/v41/engine/ds41_moe.cpp             |  40 +--
+ 3 files changed, 386 insertions(+), 57 deletions(-)
+
+diff --git a/include/strata/prefill/mmq_short_rows.hpp b/include/strata/prefill/mmq_short_rows.hpp
+index 2b3fed115..3a7917edd 100644
+--- a/include/strata/prefill/mmq_short_rows.hpp
++++ b/include/strata/prefill/mmq_short_rows.hpp
+@@ -3,7 +3,7 @@
+ 
+ namespace strata::prefill::mmq {
+ 
+-// Host-only, scoped over three run() calls for the same product. The GPU
++// Host-only, scoped over the products of one expert group. The GPU
+ // always receives its original bounds, dimensions and output indices.
+ struct ShortRows {
+     const Product* product;
+@@ -16,4 +16,9 @@ struct ShortRows {
+     ShortRows& operator=(const ShortRows&) = delete;
+ };
+ 
++// The up matrix must use the gate's type, channel stride and Q8 input.
++// Success writes clamped SwiGLU in down's D4 layout to gate.dst, which
++// must provide the same 2*FF*rows floats as two separate products.
++bool try_compact_gu_d4(const Product& gate, const void* up, int down_type, float limit, void* stream);
++
+ }  // namespace strata::prefill::mmq
+diff --git a/src/prefill/moe_mmq.cu b/src/prefill/moe_mmq.cu
+index 4226eabd9..d9d63eb00 100644
+--- a/src/prefill/moe_mmq.cu
++++ b/src/prefill/moe_mmq.cu
+@@ -593,44 +593,317 @@ thread_local const ShortRows* current_short_rows = nullptr;
+ 
+ #if defined(STRATA_MMQ_IQ1M) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH_LIST__)
+ // One CUDA block per useful I x J tile. Claimed shapes have no split-K;
+-// every output still runs the baseline tile routine over its entire K.
++// every output uses the original ggml dot products over its entire K.
+ struct Compact128 {
+     int pairs[512];  // expert in high 16, J index in low 16
+ };
++
++// Each raw slot holds a complete 256-value block and its leading/trailing
++// 16-byte alignment. A 96-byte stride gives the four rows of a warp
++// better bank distribution for IQ1_M's eight 32-bit code words.
++constexpr int kRawStride = 96;
++static constexpr __host__ __device__ int compact_table_size(ggml_type type) {
++    return type == GGML_TYPE_IQ1_M ? sizeof(iq1s_grid_gpu) :
++           sizeof(ksigns64) + (type == GGML_TYPE_IQ2_XS ? sizeof(iq2xs_grid) : sizeof(iq2xxs_grid));
++}
++
++static size_t compact_smem(const ggml_cuda_mmq_config& cfg, int cc) {
++    // The ordinary tile already includes the output indices and one Y plane.
++    return mmq_get_nbytes_shared(cfg,cc) + cfg.J*sizeof(block_q8_1_mmq)
++        + compact_table_size(cfg.type) + cfg.I*kRawStride;
++}
++
++template<ggml_type type>
++static __device__ __forceinline__ void compact_init_lut(uint2 * table, int t) {
++    if constexpr (type == GGML_TYPE_IQ1_M) {
++        static_assert(IQ1M_DELTA == 0.125f && NGRID_IQ1S == 2048);
++#pragma unroll
++        for (int i = 0; i < NGRID_IQ1S; i += 256)
++            reinterpret_cast<uint32_t *>(table)[i+t] = iq1s_grid_gpu[i+t];
++    } else {
++        static_assert(sizeof(ksigns64) == 128*sizeof(uint2));
++        if (t < 128) table[t] = reinterpret_cast<const uint2 *>(ksigns64)[t];
++        if constexpr (type == GGML_TYPE_IQ2_XXS) {
++            table[t+128] = reinterpret_cast<const uint2 *>(iq2xxs_grid)[t];
++        } else {
++            table[t+128] = reinterpret_cast<const uint2 *>(iq2xs_grid)[t];
++            table[t+384] = reinterpret_cast<const uint2 *>(iq2xs_grid)[t+256];
++        }
++    }
++}
++
+ template<ggml_type type>
++constexpr int kCompactBytes = type == GGML_TYPE_IQ1_M ? sizeof(block_iq1_m) :
++                             type == GGML_TYPE_IQ2_XS ? sizeof(block_iq2_xs) : sizeof(block_iq2_xxs);
++
++// Unpack the staged weights to the same int8 tile and float scales used
++// by ggml's MMA dot products. One thread handles 32 consecutive weights.
++template<ggml_type type, int stride, bool gu>
++static __device__ __forceinline__ void compact_load_x(
++        const char * __restrict__ raw, int * __restrict__ tile, int base, int bpr,
++        const uint2 * __restrict__ lut) {
++    static_assert(stride % 4 == 0);
++    const int t = threadIdx.x + 32*threadIdx.y;
++    const int k = t%8;
++#pragma unroll
++    for (int b = 0; b < 128; b += 32) {
++        const int i = b + t/8;
++        const unsigned off = base + (gu ? i/16*8 + i%8 : i)*bpr;
++        int * const row = tile + i*stride;
++        float * const scales = reinterpret_cast<float *>(row+64);
++        const char * const ptr = raw + kRawStride*i + ((off*kCompactBytes<type>) & 15);
++        uint2 q[4];
++        if constexpr (type == GGML_TYPE_IQ1_M) {
++            const block_iq1_m * bx = reinterpret_cast<const block_iq1_m *>(ptr);
++            const uint32_t qs = get_int_b4(bx->qs,k);
++            const uint32_t qh = reinterpret_cast<const uint16_t *>(bx->qh)[k];
++#pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                const int index = ((qs >> (8*l)) & 255) | (((qh >> (4*l)) & 15) << 8);
++                const uint32_t g = reinterpret_cast<const uint32_t *>(lut)[index & 2047];
++                // As in Split<29>, 8*nibble + bias <= 241 so no carry
++                // propagates into the next byte. Undo the 128 bias last.
++                const uint32_t bias = (index & 2048) ? 0x77777777u : 0x79797979u;
++                q[l].x = (((g << 3) & 0x78787878u) + bias) ^ 0x80808080u;
++                q[l].y = (((g >> 1) & 0x78787878u) + bias) ^ 0x80808080u;
++            }
++            const uint2 sc = *reinterpret_cast<const uint2 *>(bx->scales);
++            iq1m_scale_t scale;
++            scale.u16 = ((sc.x >> 12) & 0x000F) | ((sc.x >> 24) & 0x00F0) |
++                        ((sc.y >> 4) & 0x0F00) | ((sc.y >> 16) & 0xF000);
++            const float d = __half2float(scale.f16) / 8.0f;
++            const int v = (k < 4 ? sc.x : sc.y) >> (8*(k&2) + 6*(k&1));
++            reinterpret_cast<float2 *>(scales)[k] = make_float2(d*(2*(v&7)+1), d*(2*((v>>3)&7)+1));
++        } else {
++            uint32_t a, c;
++            if constexpr (type == GGML_TYPE_IQ2_XXS) {
++                const block_iq2_xxs * bx = reinterpret_cast<const block_iq2_xxs *>(ptr);
++                a = get_int_b2(bx->qs,2*k);
++                c = get_int_b2(bx->qs,2*k+1);
++                const float d = bx->d;
++                scales[k] = d * ((c >> 27) | 1) / 8.0f;
++            } else {
++                const block_iq2_xs * bx = reinterpret_cast<const block_iq2_xs *>(ptr);
++                a = get_int_b2(bx->qs,2*k);
++                c = get_int_b2(bx->qs,2*k+1);
++                const int ls = bx->scales[k];
++                const float d = bx->d;
++                reinterpret_cast<float2 *>(scales)[k] = make_float2(((ls & 15)*d+d/2)/4, ((ls >> 4)*d+d/2)/4);
++            }
++#pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                int j, h;
++                if constexpr (type == GGML_TYPE_IQ2_XXS) {
++                    j = (a >> (8*l)) & 255;
++                    h = (c >> (7*l)) & 127;
++                } else {
++                    const uint32_t code = (l < 2 ? a : c) >> ((l%2)*16);
++                    j = code & 511;
++                    h = (code >> 9) & 127;
++                }
++                const uint2 g = lut[128+j], signs = lut[h];
++                // IQ2 grids contain only positive, nonzero magnitudes.
++                // A complemented byte is <= 254; adding one cannot carry.
++                q[l].x = (g.x ^ signs.x) + (signs.x & 0x01010101u);
++                q[l].y = (g.y ^ signs.y) + (signs.y & 0x01010101u);
++            }
++        }
++        uint4 * const d = reinterpret_cast<uint4 *>(row+8*k);
++        d[0] = make_uint4(q[0].x,q[0].y,q[1].x,q[1].y);
++        d[1] = make_uint4(q[2].x,q[2].y,q[3].x,q[3].y);
++    }
++}
++
++// One MMA minitile has 8 gate and 8 up rows. After the final K,
++// transpose the clamped activation into the retired Y buffer so that
++// groups of eight lanes can quantize 32 adjacent FF coordinates each.
++template<ggml_type type, int J>
++static __device__ __forceinline__ void compact_write_d4(
++        const float * __restrict__ sum, const int * __restrict__ ids, float * __restrict__ tmp,
++        block_q8_1_mmq * __restrict__ out, int rows, int count, float limit) {
++    using C = ggml_cuda_mma::tile<16,8,int>;
++    constexpr int nx = ggml_cuda_mmq_get_rows_per_warp(type,J,false,GGML_PREC_Q8)/16;
++    static_assert((nx == 1 || nx == 2) && J%(nx*8) == 0 && C::ne == 4);
++    constexpr int stride = 68;
++    const int i0 = (threadIdx.y/nx)*(nx*8);
++#pragma unroll
++    for (int j0=0; j0<J; j0+=nx*8) {
++#pragma unroll
++        for (int n=0; n<nx; ++n) {
++#pragma unroll
++            for (int l=0; l<2; ++l) {
++                const int j = j0 + (threadIdx.y%nx)*8 + C::get_j(l);
++                const int i = i0 + n*8 + C::get_i(l);
++                const int si = (j0/8+n)*4+l;
++                const float g = fminf(sum[si],limit);
++                const float u = fminf(fmaxf(sum[si+2],-limit),limit);
++                tmp[j*stride+i] = g/(1.0f+__expf(-g))*u;
++            }
++        }
++    }
++    __syncthreads();
++    const int t = threadIdx.x+32*threadIdx.y;
++    const int k = t%16;
++#pragma unroll
++    for (int j0=0; j0<J; j0+=16) {
++        const int j = j0+t/16;
++        if (j >= J) continue;  // whole warps
++        const float4 v = *reinterpret_cast<const float4 *>(tmp+j*stride+4*k);
++        float amax = fabsf(v.x);
++        amax = fmaxf(amax,fabsf(v.y));
++        amax = fmaxf(amax,fabsf(v.z));
++        amax = fmaxf(amax,fabsf(v.w));
++#pragma unroll
++        for (int offset = 4; offset > 0; offset >>= 1)
++            amax = fmaxf(amax,__shfl_xor_sync(0xffffffff,amax,offset,WARP_SIZE));
++        if (j < count) {
++            const float d_inv = 127.0f / amax;
++            char4 c;
++            c.x = roundf(v.x*d_inv);
++            c.y = roundf(v.y*d_inv);
++            c.z = roundf(v.z*d_inv);
++            c.w = roundf(v.w*d_inv);
++            const int word = (blockIdx.x%2)*16+k;
++            block_q8_1_mmq * yb = out+(blockIdx.x/2)*rows+ids[j];
++            reinterpret_cast<char4 *>(yb->qs)[word] = c;
++            if (k%8 == 0) yb->d4[word/8] = 1.0f / d_inv;
++        }
++    }
++}
++
++template<ggml_type type, int J, bool gu>
++static __device__ __forceinline__ void compact_tile(
++        const char * __restrict__ x, const int * __restrict__ y, const int * __restrict__ ids,
++        float * __restrict__ dst, int offset, int ncols_y, int stride_row_x, int stride_col_dst, int count,
++        char * tables, const char * __restrict__ up, float limit) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
++    constexpr auto cfg = ggml_cuda_mmq_get_config(type,J,false,GGML_PREC_Q8);
++    constexpr int stride = ggml_cuda_mmq_get_sram_stride(cfg.sram_layout);
++    constexpr int threads = 256, words = MMQ_TILE_Y_K, plane = GGML_PAD(J*words, threads);
++    constexpr int bytes = kCompactBytes<type>;
++    static_assert(cfg.K_vram == 256 && cfg.nthreads == threads && cfg.I == 128 && words == 36);
++    static_assert((type == GGML_TYPE_IQ1_M && bytes == 56) || (type == GGML_TYPE_IQ2_XS && bytes == 74) ||
++                  (type == GGML_TYPE_IQ2_XXS && bytes == 66));
++    constexpr auto vec_dot = ggml_cuda_mmq_get_vec_dot<type,J,false,GGML_PREC_Q8>();
++    constexpr auto write_back = ggml_cuda_mmq_get_write_back<type,J,false,GGML_PREC_Q8,false>();
++    extern __shared__ __align__(16) int compact_data[];
++    int * const y0 = compact_data + 128;
++    int * const y1 = y0 + plane;
++    int * const tile_x = y1 + plane;
++    char * const raw = tables + compact_table_size(type);
++    const int t = threadIdx.x + 32*threadIdx.y;
++    const auto copy16 = [](void * to, const void * from) {
++        const unsigned p = __cvta_generic_to_shared(to);
++        if constexpr (type == GGML_TYPE_IQ2_XS || J <= 32)
++            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(p), "l"(from) : "memory");
++        else
++            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(p), "l"(from) : "memory");
++    };
++    // Each expert begins and ends on a 16-byte boundary. Round both
++    // ends of each block outwards, staying inside that expert's matrix.
++    const auto stage_x = [&](int kb) {
++        if (kb >= stride_row_x) return;
++        constexpr int copies = type == GGML_TYPE_IQ1_M ? 4 : type == GGML_TYPE_IQ2_XS ? 6 : 5;
++        static_assert(copies*16 <= kRawStride);
++#pragma unroll
++        for (int l = 0; l < copies*128; l+=threads) {
++            if (l+t >= copies*128) continue;
++            const int r = (l+t)/copies, j = (l+t)%copies;
++            const int xr = gu ? r/16*8 + r%8 : r;
++            const char * const src = gu && (r&8) ? up : x;
++            const int64_t b = (int64_t(offset+kb)+xr*stride_row_x)*bytes;
++            if (j*16 < bytes+(b&15)) copy16(raw+r*kRawStride+j*16, src+(b&-16LL)+j*16);
++        }
++    };
++    const auto stage_y = [&](int * to, int row) {
++        if (row >= 2*stride_row_x) return;
++        const int * src = y + row*ncols_y*words;
++#pragma unroll
++        for (int l=0; l<J*words; l+=4*threads) {
++            const int q = l+4*t;
++            if (q < J*words) copy16(to+q, src+q);
++        }
++    };
++
++    float sum[J/2] = {};
++    stage_x(0);
++    stage_y(y0,0);
++    asm volatile("cp.async.commit_group;" ::: "memory");
++    for (int kb = 0; kb < stride_row_x; ++kb) {
++        // The previous group supplies raw weights and the first half
++        // of Y. Overlap the other half with decoding the weights.
++        stage_y(y1,2*kb+1);
++        asm volatile("cp.async.commit_group;" ::: "memory");
++        asm volatile("cp.async.wait_group 1;" ::: "memory");
++        __syncthreads();
++        compact_load_x<type,stride,gu>(raw,tile_x,offset+kb,stride_row_x,reinterpret_cast<const uint2 *>(tables));
++        asm volatile("cp.async.wait_group 0;" ::: "memory");
++        __syncthreads();
++        // Each destination is free before the next copy. Both dot
++        // products use the original ggml code, including K order.
++        stage_x(kb+1);
++        vec_dot(tile_x,y0,sum,0);
++        __syncthreads();
++        stage_y(y0,2*kb+2);
++        asm volatile("cp.async.commit_group;" ::: "memory");
++        vec_dot(tile_x,y1,sum,MMQ_TILE_NE_K);
++        __syncthreads();
++    }
++    if constexpr (gu) {
++        compact_write_d4<type,J>(sum,ids,reinterpret_cast<float *>(y0),reinterpret_cast<block_q8_1_mmq *>(dst),
++                                 ncols_y,count,limit);
++    } else {
++        write_back(sum,ids,dst,nullptr,stride_col_dst,127,count-1,ggml_glu_op{},0.f);
++    }
++#endif
++}
++
++template<ggml_type type, bool gu>
+ __launch_bounds__(ggml_cuda_mmq_get_nthreads(type,128,false,GGML_PREC_Q8),
+                   ggml_cuda_mmq_get_occupancy(type,128,false,GGML_PREC_Q8))
+ static __global__ void compact_mmq_128(
+         const char * __restrict__ x, const int * __restrict__ y, const int * __restrict__ ids,
+         const int * __restrict__ bounds, float * __restrict__ dst,
+-        int ncols_y, int stride_row_x, int stride_col_dst, int stride_channel_x, const __grid_constant__ Compact128 work) {
++        int ncols_y, int stride_row_x, int stride_col_dst, int stride_channel_x, const __grid_constant__ Compact128 work,
++        const char * __restrict__ up, float limit) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+     constexpr int I = 128, J = 128;
+-    extern __shared__ int selected[];
++    extern __shared__ __align__(16) int selected[];
++    constexpr auto full_cfg = ggml_cuda_mmq_get_config(type,J,false,GGML_PREC_Q8);
++    constexpr int stride = ggml_cuda_mmq_get_sram_stride(full_cfg.sram_layout);
++    char * const lut = reinterpret_cast<char *>(selected + J*(1+2*MMQ_TILE_Y_K) + I*stride);
+     const int key = work.pairs[blockIdx.y];
+     const int z = key >> 16, tile = (key & 65535);
+-    const int i = I*blockIdx.x;
++    const int i = (gu ? I/2 : I)*blockIdx.x;
+     const int low = bounds[z] + tile*J, count = bounds[z+1]-low;
+     const int t = threadIdx.x + 32*threadIdx.y;
++    if constexpr (gu) {
++        // Preserve the two all-zero D4 planes for FF=2304 padded to
++        // 2560. The first two CTAs own disjoint spans in those planes.
++        if (blockIdx.x < 2) {
++            constexpr int words = sizeof(block_q8_1_mmq)/sizeof(uint4);
++            static_assert(words == 9 && sizeof(block_q8_1_mmq)%sizeof(uint4) == 0);
++            auto * const padding = reinterpret_cast<uint4 *>(dst) + ((18+blockIdx.x)*ncols_y + low)*words;
++            const int rows = count < J ? count : J;
++            for (int q=t; q<rows*words; q+=256) padding[q] = make_uint4(0,0,0,0);
++        }
++    }
++    compact_init_lut<type>(reinterpret_cast<uint2 *>(lut),t);
+     if (t < J) selected[t] = t < count ? ids[low+t] : 0;
+     __syncthreads();
+-    // The CTA and K loop are unchanged. Only the last tile may use
+-    // a narrower existing MMQ specialization. All threads choose the
+-    // same width, and each output still accumulates its entire K.
++    // A final partial tile can use a narrower MMQ specialization.
++    // All threads of a CTA choose the same width, and each output still accumulates its entire K.
+     const auto run = [&]<int W>() {
+         constexpr auto full = ggml_cuda_mmq_get_config(type,J,false,GGML_PREC_Q8);
+         constexpr auto cfg = ggml_cuda_mmq_get_config(type,W,false,GGML_PREC_Q8);
+         static_assert(cfg.type == type && cfg.I == I && cfg.J == W && cfg.nthreads == full.nthreads &&
+                       cfg.rows_per_warp() == (W < 48 ? 16 : 32) && cfg.sram_layout == full.sram_layout &&
+                       cfg.K_vram == full.K_vram && cfg.stream_k && !cfg.fallback);
+-        mul_mat_q_process_tile<type,W,false,false,GGML_PREC_Q8,false>(
+-            x,nullptr,z*stride_channel_x+i*stride_row_x,
+-            y+low*(sizeof(block_q8_1_mmq)/sizeof(int)),selected,dst+i,
+-            nullptr,nullptr,ggml_glu_op{},0.f,stride_row_x,ncols_y,stride_col_dst,
+-            I-1,count-1,0,stride_row_x);
++        compact_tile<type,W,gu>(x,y+low*MMQ_TILE_Y_K,selected,gu ? dst : dst+i,z*stride_channel_x+i*stride_row_x,
++                                ncols_y,stride_row_x,stride_col_dst,count,lut,up,limit);
+     };
+     constexpr int H = 5120, FF = 2304;
+-    const bool projection = (gridDim.x == FF/I && stride_row_x == H/256) ||
++    const bool projection = gu || (gridDim.x == FF/I && stride_row_x == H/256) ||
+                             (gridDim.x == H/I && stride_row_x == FF/256);
+     if (projection && count > 0 && count <= 80) {
+         if      (count <=  8) run.template operator()<8>();
+@@ -645,34 +918,37 @@ static __global__ void compact_mmq_128(
+     NO_DEVICE_CODE;
+ #endif
+ }
+-template<ggml_type type>
+-static void compact_launch_128(const mmq_args& a, cudaStream_t s, const Compact128& work, int tiles) {
++template<ggml_type type, bool gu = false>
++static void compact_launch_128(const mmq_args& a, cudaStream_t s, const Compact128& work, int tiles,
++                               const char * up=nullptr, float limit=0.f) {
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+     const auto cfg = ggml_cuda_mmq_get_config(type,128,false,cc);
+-    const size_t smem=mmq_get_nbytes_shared(cfg,cc);
++    const size_t smem=compact_smem(cfg,cc);
+     static thread_local bool ready[GGML_CUDA_MAX_DEVICES] = {};
+     const int dev = ggml_cuda_get_device();
+     if (!ready[dev]) {
+-        CUDA_CHECK(cudaFuncSetAttribute(compact_mmq_128<type>,cudaFuncAttributeMaxDynamicSharedMemorySize,(int)smem));
++        CUDA_CHECK(cudaFuncSetAttribute(compact_mmq_128<type,gu>,cudaFuncAttributeMaxDynamicSharedMemorySize,(int)smem));
+         ready[dev] = true;
+     }
+-    const int ny = (int)(a.nrows_x/128);
++    const int ny = (int)(a.nrows_x/(gu ? 64 : 128));
+     const dim3 grid(ny,tiles,1);
+-    compact_mmq_128<type><<<grid,dim3(32,cfg.nthreads/32),smem,s>>>(
+-        a.x,a.y,a.ids_dst,a.expert_bounds,a.dst,a.ncols_y,a.stride_row_x,a.nrows_dst,a.stride_channel_x,work);
++    compact_mmq_128<type,gu><<<grid,dim3(32,cfg.nthreads/32),smem,s>>>(
++        a.x,a.y,a.ids_dst,a.expert_bounds,a.dst,a.ncols_y,a.stride_row_x,a.nrows_dst,a.stride_channel_x,work,up,limit);
+ }
+ 
+ // Build a compact launch only when the rectangular grid would issue
+ // substantially more blocks. The map is passed by value, never kept by
+ // the stream or derived by reading the GPU's bounds back to the host.
+-static bool try_compact_mmq(const mmq_args& a, const int32_t* b, cudaStream_t stream, bool short_batch) {
++static bool try_compact_mmq(const mmq_args& a, const int32_t* b, cudaStream_t stream, bool short_batch,
++                            const char * up=nullptr, float limit=0.f) {
+     if (short_batch) {
+         if (a.J_best < 48 || a.J_best > 128 || a.J_best % 16 ||
+             a.nchannels_x < 16 || a.ncols_dst > 6144 || a.ncols_max > 1024 ||
+             !((a.nrows_x == 2304 && a.ncols_x == 5120 && a.nrows_dst == 4608) ||
+               (a.nrows_x == 5120 && a.ncols_x == 2304 && a.nrows_dst == 5120))) return false;
+     } else if (a.J_best != 128) return false;
+-    if (!b || !a.ids_dst || !a.expert_bounds || a.fusion.gate || a.y_scale ||
++    if (!b || !a.x || !a.y || ((uintptr_t(a.x) | uintptr_t(a.y)) & 15) ||
++        !a.ids_dst || !a.expert_bounds || a.fusion.gate || a.y_scale ||
+         a.nchannels_x != a.nchannels_y || a.nchannels_x < 1 || a.nchannels_x > 384 ||
+         a.ncols_dst < 1 || a.ncols_dst > 512*128 || a.ncols_max < 1 || a.ncols_max > a.ncols_dst ||
+         a.nrows_x < 128 || a.nrows_x%128 || a.ncols_x < 256 || a.ncols_x%256 ||
+@@ -682,6 +958,10 @@ static bool try_compact_mmq(const mmq_args& a, const int32_t* b, cudaStream_t st
+         b[0] || b[a.nchannels_x] != a.ncols_dst) return false;
+     const auto t=a.type_x;
+     if (t != GGML_TYPE_IQ1_M && t != GGML_TYPE_IQ2_XXS && t != GGML_TYPE_IQ2_XS) return false;
++    // The aligned reads can touch neighboring blocks within an expert.
++    // The whole matrix and channel step must be multiples of 16 bytes.
++    if ((a.stride_channel_x % (t == GGML_TYPE_IQ1_M ? 2 : 8)) ||
++        a.ncols_y != a.ncols_dst || a.stride_row_x > INT32_MAX/(2*MMQ_TILE_Y_K*a.ncols_y)) return false;
+     static const bool tile_only = [] {
+         const char * v = std::getenv("GGML_CUDA_MMQ_STREAM_K_MOE");
+         return !v || *v != '1';
+@@ -691,7 +971,7 @@ static bool try_compact_mmq(const mmq_args& a, const int32_t* b, cudaStream_t st
+     if (info.cc != GGML_CUDA_CC_BLACKWELL || ggml_cuda_highest_compiled_arch(info.cc) != 1200) return false;
+     const auto cfg=ggml_cuda_mmq_get_config(t,128,false,info.cc);
+     if (cfg.type != t || cfg.I != 128 || cfg.J != 128 || cfg.nthreads != 256 ||
+-        !cfg.stream_k || cfg.fallback || mmq_get_nbytes_shared(cfg,info.cc) > info.smpbo) return false;
++        !cfg.stream_k || cfg.fallback || compact_smem(cfg,info.cc) > info.smpbo) return false;
+     if (short_batch) {
+         const auto old=ggml_cuda_mmq_get_config(t,a.J_best,false,info.cc);
+         if (old.type != t || old.J != a.J_best || old.I != cfg.I || old.nthreads != cfg.nthreads ||
+@@ -724,6 +1004,17 @@ static bool try_compact_mmq(const mmq_args& a, const int32_t* b, cudaStream_t st
+         used += 512-tiny;
+     }
+     if (short_batch ? 10*cost > 9*old_cost : used*3 > a.nchannels_x*((a.ncols_max+127)/128)) return false;
++    if (up) {
++        if (((uintptr_t(up) | uintptr_t(a.dst)) & 15) || !a.dst || a.nrows_x != 2304 || a.ncols_x != 5120 ||
++            a.nrows_dst != 4608 || a.ncols_dst < 2) return false;
++        switch (t) {
++            case GGML_TYPE_IQ1_M:   compact_launch_128<GGML_TYPE_IQ1_M,true>(a,stream,map,used,up,limit); break;
++            case GGML_TYPE_IQ2_XXS: compact_launch_128<GGML_TYPE_IQ2_XXS,true>(a,stream,map,used,up,limit); break;
++            case GGML_TYPE_IQ2_XS:  compact_launch_128<GGML_TYPE_IQ2_XS,true>(a,stream,map,used,up,limit); break;
++            default: return false;
++        }
++        return true;
++    }
+     switch (t) {
+         case GGML_TYPE_IQ1_M:   compact_launch_128<GGML_TYPE_IQ1_M>(a,stream,map,used); break;
+         case GGML_TYPE_IQ2_XXS: compact_launch_128<GGML_TYPE_IQ2_XXS>(a,stream,map,used); break;
+@@ -787,21 +1078,9 @@ ShortRows::~ShortRows() noexcept {
+     if (host) current_short_rows = previous;
+ }
+ 
+-void Context::run(const Product& p, void* stream) {
+-    if (p.n <= 0 || p.max_rows <= 0) return;
+-#if !defined(GGML_USE_HIP)
+-    // STRATA_IQ4_W4A8=1 (opt-in; =2: the IQ4_NL down products only): IQ4_XS / IQ4_NL products through the pipelined int8
+-    // kernel of moe_iq4_w4a8.cu where it gives MMQ's tiling-mode bits (sm_80..sm_88, no stream-k split); it declines
+-    // every other product, and unset this function is unchanged
+-    if (const int m = iq4_w4a8_mode(); m == 1 || (m == 2 && p.type == GGML_TYPE_IQ4_NL)) {
+-        if (run_iq4_w4a8(p, stream)) {
+-            ck(cudaGetLastError(), "iq4 w4a8");
+-            return;
+-        }
+-    }
+-#endif
++static mmq_args product_args(const Product& p, bool glu) {
+     const ggml_type t = (ggml_type) p.type;
+-        const int64_t qk = type_blck((int) t), bpr = p.w_cols / qk;   // (upstream: the trellis types' block too)
++    const int64_t qk = type_blck((int) t), bpr = p.w_cols / qk;   // (upstream: the trellis types' block too)
+     // The tile width J_best, chosen as ggml's mmq.cu host code does since upstream #29953 (mmq_args' last field was
+     // ncols_opt - the per-expert row count - and is now J_best: passing max_rows there launched an invalid tile,
+     // GGML_ABORT "J_best=75").  Smallest tile count over J = 8..128 among the configs that fit shared memory.  The
+@@ -821,7 +1100,7 @@ void Context::run(const Product& p, void* stream) {
+         }
+         if (J_best <= 0) throw std::runtime_error("moe_mmq: no MMQ tile fits");
+ #if !defined(GGML_USE_HIP)
+-        if (!fallback && !glu_gate_ && current_short_rows && !current_short_rows->compact && current_short_rows->product == &p)
++        if (!fallback && !glu && current_short_rows && !current_short_rows->compact && current_short_rows->product == &p)
+             J_best = short_rows_j(p, (int) J_best, cc, smpbo, current_short_rows->host);
+ #endif
+     }
+@@ -831,11 +1110,50 @@ void Context::run(const Product& p, void* stream) {
+         if (J_best <= 0) throw std::runtime_error("moe_mmq: no MMQ tile fits");
+     }
+ #endif
+-    mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, p.y_scale,
++    return {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, p.y_scale,
+                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
+                         p.n, p.n, p.tab ? 0 : (int64_t) (p.expert_bytes / type_bytes((int) t)), 0, 0,
+                         1, 1, 0, 0, 0,
+                         p.max_rows, (int) J_best};
++}
++
++bool try_compact_gu_d4(const Product& p, const void* up, int down_type, float limit, void* stream) {
++#if defined(STRATA_MMQ_IQ1M) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000 && defined(__CUDA_ARCH_LIST__)
++    const auto d4 = [](int t) {
++        return (t == GGML_TYPE_IQ1_M || t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS) &&
++               mmq_get_q8_1_ds_layout(activation_quant_type(t)) == MMQ_Q8_1_DS_LAYOUT_D4;
++    };
++    if (!current_short_rows || current_short_rows->product != &p || !up || p.tab || p.y_scale ||
++        p.w_rows != 2304 || p.w_cols != 5120 || p.ld_dst != 4608 || p.n < 2 || p.n > 384 ||
++        p.total_rows < p.n || p.total_rows > 512*128 || p.max_rows < 1 || p.max_rows > p.total_rows ||
++        !d4(p.type) || !d4(down_type) || p.expert_bytes%type_bytes(p.type) ||
++        q8_bytes(p.total_rows,p.w_rows) > p.total_rows*p.ld_dst*sizeof(float)) return false;
++    const auto a = product_args(p,false);
++    if (!try_compact_mmq(a,current_short_rows->host,(cudaStream_t)stream,!current_short_rows->compact,
++                         static_cast<const char *>(up),limit)) return false;
++    ck(cudaGetLastError(), "compact MMQ gate/up D4");
++    return true;
++#else
++    (void)p; (void)up; (void)down_type; (void)limit; (void)stream;
++    return false;
++#endif
++}
++
++void Context::run(const Product& p, void* stream) {
++    if (p.n <= 0 || p.max_rows <= 0) return;
++#if !defined(GGML_USE_HIP)
++    // STRATA_IQ4_W4A8=1 (opt-in; =2: the IQ4_NL down products only): IQ4_XS / IQ4_NL products through the pipelined int8
++    // kernel of moe_iq4_w4a8.cu where it gives MMQ's tiling-mode bits (sm_80..sm_88, no stream-k split); it declines
++    // every other product, and unset this function is unchanged
++    if (const int m = iq4_w4a8_mode(); m == 1 || (m == 2 && p.type == GGML_TYPE_IQ4_NL)) {
++        if (run_iq4_w4a8(p, stream)) {
++            ck(cudaGetLastError(), "iq4 w4a8");
++            return;
++        }
++    }
++#endif
++    mmq_args a = product_args(p, glu_gate_ != nullptr);
++    const ggml_type t = a.type_x;
+     if (glu_gate_) {   // run_glu's fused path (glu_supported checked there)
+         a.fusion.gate = glu_gate_;
+         a.fusion.glu_op = GGML_GLU_OP_SWIGLU_CLAMP;
+diff --git a/tools/v41/engine/ds41_moe.cpp b/tools/v41/engine/ds41_moe.cpp
+index c7806bfe5..1cddcce03 100644
+--- a/tools/v41/engine/ds41_moe.cpp
++++ b/tools/v41/engine/ds41_moe.cpp
+@@ -9850,23 +9850,29 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+         p.w = MP.tg ? tc + MP.g2 : base; p.expert_bytes = MP.tg ? MP.SL2 : (size_t) SL;
+         p.type = gt; p.w_rows = FF; p.w_cols = H; p.xq = gp.m_xg;
+         p.ids = (const int32_t*) gp.m_iota; p.dst = (float*) gp.m_gu; p.ld_dst = 2 * FF;
+-        gp.m_ctx->run(p, gp.s);
+-        p.w = MP.tu ? tc + MP.u2 : base + GL.up_off; p.expert_bytes = MP.tu ? MP.SL2 : (size_t) SL;
+-        p.type = ut; p.xq = ut != gt ? gp.m_xu : gp.m_xg; p.dst = (float*) gp.m_gu + FF;
+-        gp.m_ctx->run(p, gp.s);
+-        // Both MMQ reads have already been enqueued on gp.s. The down
+-        // product completes on that stream before the next run writes m_xg.
+-        // Use a local alias so every cudaMalloc still has exactly one owner.
+-        void* const down = gp.m_xd ? gp.m_xd : gp.m_xg;
+-        if (!wide || !std::isfinite(GL.swiglu_limit) ||
+-            !mmq::try_swiglu_clamp_d4((const float*)gp.m_gu, down, R, FF, dt, GL.swiglu_limit, gp.s)) {
+-            if (!gp.m_h)
+-                ck(chunk_malloc(im, &gp.m_h, (size_t)gp.m_rows * (size_t)FF * sizeof(float)), "m_h");
+-            if (std::isfinite(GL.swiglu_limit))   // DeepSeek-V4 (every layer clamps at 10)
+-                mmq::swiglu_clamp((const float*) gp.m_gu, (float*) gp.m_h, R, FF, false, GL.swiglu_limit, gp.s);
+-            else
+-                mmq::swiglu((const float*) gp.m_gu, (float*) gp.m_h, R, FF, false, gp.s);
+-            mmq::quantize((const float*) gp.m_h, nullptr, down, dt, FF, FF, R, gp.s);
++        // A compact gate/up tile can write D4 into m_gu directly.
++        // m_xg remains live as its read-only input until this kernel ends.
++        void* down = gp.m_gu;
++        if (!((compact || short_rows) && gt == ut && std::isfinite(GL.swiglu_limit) &&
++              mmq::try_compact_gu_d4(p, base + GL.up_off, dt, GL.swiglu_limit, gp.s))) {
++            gp.m_ctx->run(p, gp.s);
++            p.w = MP.tu ? tc + MP.u2 : base + GL.up_off; p.expert_bytes = MP.tu ? MP.SL2 : (size_t) SL;
++            p.type = ut; p.xq = ut != gt ? gp.m_xu : gp.m_xg; p.dst = (float*) gp.m_gu + FF;
++            gp.m_ctx->run(p, gp.s);
++            // Both MMQ reads have already been enqueued on gp.s. The down
++            // product completes on that stream before the next run writes m_xg.
++            // Use a local alias so every cudaMalloc still has exactly one owner.
++            down = gp.m_xd ? gp.m_xd : gp.m_xg;
++            if (!wide || !std::isfinite(GL.swiglu_limit) ||
++                !mmq::try_swiglu_clamp_d4((const float*)gp.m_gu, down, R, FF, dt, GL.swiglu_limit, gp.s)) {
++                if (!gp.m_h)
++                    ck(chunk_malloc(im, &gp.m_h, (size_t)gp.m_rows * (size_t)FF * sizeof(float)), "m_h");
++                if (std::isfinite(GL.swiglu_limit))   // DeepSeek-V4 (every layer clamps at 10)
++                    mmq::swiglu_clamp((const float*) gp.m_gu, (float*) gp.m_h, R, FF, false, GL.swiglu_limit, gp.s);
++                else
++                    mmq::swiglu((const float*) gp.m_gu, (float*) gp.m_h, R, FF, false, gp.s);
++                mmq::quantize((const float*) gp.m_h, nullptr, down, dt, FF, FF, R, gp.s);
++            }
+         }
+         p.w = MP.td ? tc + MP.d2 : base + GL.down_off; p.expert_bytes = MP.td ? MP.SL2 : (size_t) SL;
+         p.type = dt; p.w_rows = H; p.w_cols = FF; p.xq = down;
+-- 
+2.53.0
+

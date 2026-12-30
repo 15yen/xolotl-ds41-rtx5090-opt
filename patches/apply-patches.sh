@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Apply the RTX 5090 optimization series (and optional vendored llama.cpp patch)
+# Apply the RTX 5090 optimization series (and optional vendored llama.cpp patches)
 # onto an Indras-Mirror/Xolotl checkout with strict integrity checks,
 # atomic pre-flight 3-way dry-run validation, and automatic rollback on failure.
 #
@@ -11,7 +11,7 @@ set -euo pipefail
 #
 # Options:
 #   --check                     Verify patch checksums and dry-run in a temporary detached worktree only
-#   --with-llama-cpp            Also verify/apply the vendored third_party/llama.cpp cumulative patch
+#   --with-llama-cpp            Also verify/apply the vendored third_party/llama.cpp patch series
 #   --strict-base               Require Xolotl HEAD == XOLOTL_BASE
 #   --allow-base-mismatch       Backward-compatibility flag for Xolotl base only (3-way dry-run is now the default)
 #   --allow-llama-base-mismatch Allow third_party/llama.cpp HEAD != LLAMA_BASE (strict pin is enforced by default)
@@ -22,8 +22,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 XOLOTL_BASE="9325d07c0442c4478e37bdb08be7552303f2bdc3"
 LLAMA_BASE="6050b467c07a95c7b87debd4ddac2f8ba8d9b807"
-EXPECTED_PATCH_COUNT=16
-LLAMA_PATCH_NAME="llama.cpp-6050b467-full.patch"
+EXPECTED_PATCH_COUNT=22
+LLAMA_PATCH_NAMES=(
+  "llama.cpp-6050b467-full.patch"
+  "llama.cpp-6050b467-01-attention-reuse-keys-and-expand-selected-rows.patch"
+  "llama.cpp-6050b467-02-decode-share-router-and-quantized-vector-loads.patch"
+  "llama.cpp-6050b467-03-prefill-tune-quantized-tiles-and-state-updates.patch"
+)
 
 declare -A EXPECTED_SHA256=(
   ["0001-opt-compat-GSQ-RCO-IQ1_M-vision-bias-support-and-nat.patch"]="0e68eaece4282b50255f9a6a38700cc02335521b5a5cb914e98de4be5791fa27"
@@ -42,7 +47,16 @@ declare -A EXPECTED_SHA256=(
   ["0014-opt-moe-overlap-reads-and-restore-expert-cache-slots.patch"]="4e14d4b7d768a3038974b6624ff0b5a76cdbde4fbded187b54bd9ead6167edcf"
   ["0015-opt-dspark-overlap-loading-and-speed-up-sampling.patch"]="8ad399161888503345971231069a430625f806d48f5bab0315646a6223668e3b"
   ["0016-opt-decode-reuse-history-and-tune-draft-length.patch"]="dcfd16769737b59622035c61140e7e6c8d4c6b9f3049b0cf519d8e949028ddb7"
+  ["0017-opt-tokenizer-reuse-repeated-text-between-numbers.patch"]="3bb23f1c8da9dc76590100bce98336cedaa52bd5bc819410e0d5c497a67e4d47"
+  ["0018-opt-prefill-pipeline-and-fuse-expert-projections.patch"]="b0584a0b98513fa238190eb07268e044f4da9d45042d288316f7c2e5b4b36e6a"
+  ["0019-opt-decode-tune-IQ-tiles-and-rank-expert-predictions.patch"]="d008ae8aad940775002f66f16d2e3a0d00b492ad26280f22eb4c5f9e162779b8"
+  ["0020-opt-moe-submit-short-transfers-in-read-order.patch"]="9b3447f6670a7150316836c28a2cce627b9cf6ec1d5e67e0a9d3e829f431a84d"
+  ["0021-opt-moe-reuse-staging-space-and-evicted-weights.patch"]="8bcc345249fc5c2391a0f37e1a7737ba15119e68bf3d67274533862049846fc5"
+  ["0022-opt-moe-retain-frequent-reads-within-host-limits.patch"]="7c085d21a25419bb5a5bf35a3efe357be4ffd9fb1e6456b9a8d63a54d034bb80"
   ["llama.cpp-6050b467-full.patch"]="b42b6e2377d9e4e0db81eba59168f5b0f4999ab688421c5c8709b7bbabc1aa27"
+  ["llama.cpp-6050b467-01-attention-reuse-keys-and-expand-selected-rows.patch"]="16a020be0e432e57bf462d7ff2e0e74be9baaf097ad0d2ccf9a1e40372ecfb38"
+  ["llama.cpp-6050b467-02-decode-share-router-and-quantized-vector-loads.patch"]="ff7f734e02ceb142653558844d0307e8c51a276511200d90f22d5eda0e5a5f38"
+  ["llama.cpp-6050b467-03-prefill-tune-quantized-tiles-and-state-updates.patch"]="363a7fd96891f7b4fc899534f77896579cdad20db8215e3a2fe1116817e71078"
 )
 
 PATCH_NAMES=(
@@ -62,6 +76,12 @@ PATCH_NAMES=(
   "0014-opt-moe-overlap-reads-and-restore-expert-cache-slots.patch"
   "0015-opt-dspark-overlap-loading-and-speed-up-sampling.patch"
   "0016-opt-decode-reuse-history-and-tune-draft-length.patch"
+  "0017-opt-tokenizer-reuse-repeated-text-between-numbers.patch"
+  "0018-opt-prefill-pipeline-and-fuse-expert-projections.patch"
+  "0019-opt-decode-tune-IQ-tiles-and-rank-expert-predictions.patch"
+  "0020-opt-moe-submit-short-transfers-in-read-order.patch"
+  "0021-opt-moe-reuse-staging-space-and-evicted-weights.patch"
+  "0022-opt-moe-retain-frequent-reads-within-host-limits.patch"
 )
 
 usage() {
@@ -130,8 +150,15 @@ if [[ "${#FOUND_PATCHES[@]}" -ne "$EXPECTED_PATCH_COUNT" ]]; then
   exit 1
 fi
 
+mapfile -t FOUND_LLAMA < <(find "$SCRIPT_DIR" -maxdepth 1 -name 'llama.cpp-*.patch' | sort)
+if [[ "${#FOUND_LLAMA[@]}" -ne "${#LLAMA_PATCH_NAMES[@]}" ]]; then
+  echo "Error: expected ${#LLAMA_PATCH_NAMES[@]} llama.cpp patches, found ${#FOUND_LLAMA[@]}." >&2
+  exit 1
+fi
+
 PATCHES=()
-for name in "${PATCH_NAMES[@]}"; do
+LLAMA_PATCHES=()
+for name in "${PATCH_NAMES[@]}" "${LLAMA_PATCH_NAMES[@]}"; do
   p="$SCRIPT_DIR/$name"
   if [[ ! -f "$p" ]]; then
     echo "Error: missing required patch file: $p" >&2
@@ -145,23 +172,13 @@ for name in "${PATCH_NAMES[@]}"; do
     echo "  actual  : $actual" >&2
     exit 1
   fi
-  PATCHES+=("$p")
+  if [[ "$name" == llama.cpp-* ]]; then
+    LLAMA_PATCHES+=("$p")
+  else
+    PATCHES+=("$p")
+  fi
 done
-
-LLAMA_PATCH="$SCRIPT_DIR/$LLAMA_PATCH_NAME"
-if [[ ! -f "$LLAMA_PATCH" ]]; then
-  echo "Error: missing required patch file: $LLAMA_PATCH" >&2
-  exit 1
-fi
-actual_llama="$(sha256sum "$LLAMA_PATCH" | awk '{print $1}')"
-expected_llama="${EXPECTED_SHA256[$LLAMA_PATCH_NAME]}"
-if [[ "$actual_llama" != "$expected_llama" ]]; then
-  echo "Error: SHA-256 mismatch for $LLAMA_PATCH_NAME" >&2
-  echo "  expected: $expected_llama" >&2
-  echo "  actual  : $actual_llama" >&2
-  exit 1
-fi
-echo "OK: verified $EXPECTED_PATCH_COUNT series patches + $LLAMA_PATCH_NAME (SHA-256)."
+echo "OK: verified $EXPECTED_PATCH_COUNT Xolotl and ${#LLAMA_PATCHES[@]} llama.cpp patches (SHA-256)."
 
 # ---------------------------------------------------------------------------
 # 2. Verify target repositories (supports standard clones, worktrees, submodules)
@@ -240,6 +257,7 @@ fi
 # 3. Pre-flight atomic dry-run in an isolated detached worktree (+ llama check)
 # ---------------------------------------------------------------------------
 TMP_WT=""
+LLAMA_PATCH=""
 APPLYING=0
 XOLOTL_MODIFIED=0
 LLAMA_MODIFIED=0
@@ -264,6 +282,9 @@ cleanup_and_rollback() {
       git -C "$LLAMA_DIR" apply -R "$LLAMA_PATCH" || echo "Error: inspect llama.cpp before retrying" >&2
     fi
   fi
+  if [[ -n "$LLAMA_PATCH" ]]; then
+    rm -f -- "$LLAMA_PATCH"
+  fi
   if [[ -n "$TMP_WT" ]]; then
     git -C "$TMP_WT" am --abort >/dev/null 2>&1 || true
     git -C "$TARGET" worktree remove --force "$TMP_WT" >/dev/null 2>&1 || true
@@ -275,9 +296,13 @@ cleanup_and_rollback() {
 trap cleanup_and_rollback EXIT
 
 if [[ "$WITH_LLAMA" -eq 1 ]]; then
-  echo "Pre-flight: checking llama.cpp patch against $LLAMA_DIR ..."
+  # One input lets git apply check dependent changes in sequence, write
+  # them atomically and reverse them in the correct order on rollback.
+  LLAMA_PATCH="$(mktemp "${TMPDIR:-/tmp}/xolotl-llama.XXXXXX")"
+  cat "${LLAMA_PATCHES[@]}" > "$LLAMA_PATCH"
+  echo "Pre-flight: checking llama.cpp patches against $LLAMA_DIR ..."
   git -C "$LLAMA_DIR" apply --check "$LLAMA_PATCH"
-  echo "OK: llama.cpp patch applies cleanly."
+  echo "OK: llama.cpp patches apply cleanly."
 fi
 
 TMP_WT="$(mktemp -d "${TMPDIR:-/tmp}/xolotl-patch-check.XXXXXX")"
@@ -311,7 +336,7 @@ if [[ "$CHECKOUT_TESTED_BASE" -eq 1 && "$ORIG_XOLOTL_HEAD" != "$XOLOTL_BASE" ]];
 fi
 
 if [[ "$WITH_LLAMA" -eq 1 ]]; then
-  echo "Applying vendored llama.cpp patch to $LLAMA_DIR ..."
+  echo "Applying vendored llama.cpp patches to $LLAMA_DIR ..."
   git -C "$LLAMA_DIR" apply "$LLAMA_PATCH"
   LLAMA_MODIFIED=1
 fi

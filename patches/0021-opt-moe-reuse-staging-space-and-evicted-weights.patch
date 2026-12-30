@@ -1,0 +1,593 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Wed, 30 Dec 2026 23:40:16 +0900
+Subject: [PATCH 21/22] opt(moe): reuse staging space and evicted weights
+
+---
+ tools/v41/engine/ds41_generate.cpp |  17 ++-
+ tools/v41/engine/ds41_moe.cpp      | 275 +++++++++++++++++++++++++------------
+ tools/v41/engine/ds41_moe.hpp      |   8 +-
+ 3 files changed, 209 insertions(+), 91 deletions(-)
+
+diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
+index 2c3393565..9ebac054f 100644
+--- a/tools/v41/engine/ds41_generate.cpp
++++ b/tools/v41/engine/ds41_generate.cpp
+@@ -4066,6 +4066,10 @@ int main(int argc, char ** argv) {
+             // Traces on 5120 x 2304: with a hidden prefix and the shared
+             // MMQ buffers the wide tier needs 0.12 MiB per column. Retain
+             // the graph bound and margin, including at longer contexts.
++            auto stage_credit = [&]() -> double {
++                if (!hidden.owner || !share_columns) return 0.0;
++                return (double) std::min(hidden.owner->retained_bytes(), hidden.owner->stage_bytes_saved(retain_width));
++            };
+             auto wide_line = [&](double saved) {
+                 return (saved > 0 && hidden.owner && hidden.owner->retained_bytes() > 0 && retain_width >= 16384 &&
+                         n_embd == 5120 && G.n_ff == 2304 && SB == 512 && top_k == 6
+@@ -4100,7 +4104,7 @@ int main(int argc, char ** argv) {
+                     // Only claim the same bytes the device halves give
+                     // back, and only in one short, unsplit wide call.
+                     if (share_columns && NS == 0 && dh <= SB && dh <= PB)
+-                        short_credit = (double) tier.short_stage_bytes_saved(dh);
++                        short_credit = (double) tier.stage_bytes_saved(dh);
+                     const double need = (4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) std::min(dh, PB)) +
+                                         a.vram_margin_gib * 1073741824.0 - keep_short * 1048576.0 - short_credit;
+                     // STRATA_SERVE_KEEP_FIXED=1 (opt-in): the borrow follows from the batch alone - the width's need below
+@@ -4119,12 +4123,17 @@ int main(int argc, char ** argv) {
+                                         2.5 * 1073741824.0 + 0.78 * 1048576.0 * (double) dh + g_need);
+                     }
+                     std::string kerr;
++                    // Replace staging memory with parked pages only for a
++                    // single unsplit call. Do not move the visible cut.
++                    const int park_width = wide && share_columns && (dh > 512 || short_credit > 0) &&
++                                           dh <= PB && dh <= 4096 && NS == 0 && !is_vision &&
++                                           pipe.n_stages() == 1 && lent.empty() ? dh : 0;
+                     int64_t g = 0; bool shrink_ok = true;
+                     for (int st = 0; st < pipe.n_stages(); ++st) {
+                         std::string sk;
+                         // after a LEND (rb21) the lent tail is a part of this borrow: evict only the rest of it
+                         const int64_t lt = lent.empty() ? 0 : lent[(size_t) st];
+-                        const int64_t gs = keep_fixed ? pipe.tier(st).shrink_cache_for((int64_t) give - lt, sk, lt > 0, true)
++                        const int64_t gs = keep_fixed ? pipe.tier(st).shrink_cache_for((int64_t) give - lt, sk, lt > 0, true, park_width)
+                                                       : pipe.tier(st).shrink_cache_for((int64_t) need, sk, lt > 0);
+                         if (gs < 0) { shrink_ok = false; kerr = sk.empty() ? kerr : sk; g = -1; break; }
+                         g += gs;
+@@ -4202,6 +4211,7 @@ int main(int argc, char ** argv) {
+                         const double mib_g = wc ? 0.38 - saved : 0.78, gib_g = wc ? 4.3 : 2.5;
+                         auto fit_at = [&](double fb) -> int64_t {
+                             const double mib_line = wc ? wide_line(saved) : 0.95;
++                            if (wc) fb += stage_credit();
+                             const double room = fb - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
+                             const double room_g = fb - a.vram_margin_gib * 1073741824.0 - gib_g * 1073741824.0 - g_need;
+                             return std::max<int64_t>(1, std::min<int64_t>(PB, std::min<int64_t>((int64_t) (room / (mib_line * 1048576.0)),
+@@ -4435,7 +4445,8 @@ int main(int argc, char ** argv) {
+                 const double mib_g = wide_cols ? 0.38 - saved : 0.78, gib_g = wide_cols ? 4.3 : 2.5;
+                 auto fit_cap = [&](size_t fb) {
+                     const double mib_line = wide_cols ? wide_line(saved) : 0.95;
+-                    const double available = (double) fb + (kept ? short_credit : 0.0);
++                    const double available = (double) fb + (kept ? short_credit + tier.parked_bytes()
++                                                                  : wide_cols ? stage_credit() : 0.0);
+                     room = available - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
+                     const double room_g = available - a.vram_margin_gib * 1073741824.0 - gib_g * 1073741824.0 - g_need;
+                     fit_line = (int) std::max<int64_t>(2, (int64_t) (room / (mib_line * 1048576.0)));
+diff --git a/tools/v41/engine/ds41_moe.cpp b/tools/v41/engine/ds41_moe.cpp
+index b217ef191..b3b7a4701 100644
+--- a/tools/v41/engine/ds41_moe.cpp
++++ b/tools/v41/engine/ds41_moe.cpp
+@@ -1582,6 +1582,9 @@ struct Ds41MoeImpl {
+     std::unique_ptr<ChunkStage> cstage;   ///< chunk_prefetch: the two pinned slabs
+ #endif
+     std::unique_ptr<Rebal> rebal;         ///< STRATA_ARENA_REBAL (null = off)
++    // Physical pages held behind the evicted suffix until regrow. These
++    // slots have no residency entries and cannot affect prompt routing.
++    int64_t parked_bytes = 0;
+     std::vector<std::array<int32_t, 3>> shrunk;   ///< shrink_cache_for: (slot, layer, expert) evicted, for regrow_cache
+ };
+ 
+@@ -4202,10 +4205,54 @@ static void drain_retained(Ds41MoeImpl& im) {
+ static void discard_prefix(Ds41MoeImpl& im, const char* why) {
+     if (!im.retained) return;
+     drain_retained(im);
++    im.gpu->saved_tail.clear();
+     std::fprintf(stderr, "retain: discard %lld MiB (%s)\n", (long long) (im.retained->mapped_bytes() >> 20), why);
+     im.retained.reset();
+ }
+ 
++static bool seed_waves_available(const Ds41MoeImpl& im);
++static const uint8_t* saved_tail_src(const Gpu& gp, int64_t layer, int32_t e, int64_t bytes);
++
++using CacheSlot = std::array<int32_t, 3>;
++static std::vector<CacheSlot> evicted_slots(const Ds41MoeImpl& im, const strata::core::ExpertCache& c, int64_t keep) {
++    std::vector<CacheSlot> gone;
++    for (int64_t l = 0; l < im.g.n_layers; ++l)
++        for (int64_t e = 0; e < im.g.n_experts; ++e) {
++            const int32_t sl = c.slot_of(l, e);
++            if (sl >= keep) gone.push_back({sl, (int32_t) l, (int32_t) e});
++        }
++    std::sort(gone.begin(), gone.end());
++    return gone;
++}
++
++static bool save_file_tail(Ds41MoeImpl& im, strata::core::ExpertCache& c,
++                           const std::vector<CacheSlot>& gone, int64_t mapped_slots) {
++    Gpu& gp = *im.gpu;
++    gp.saved_tail.clear();
++    gp.touched = 0;
++    if (!seed_waves_available(im) || gp.c_bhalf < 2 * ((im.blob + 4095) & ~int64_t(4095)) ||
++        im.g.n_layers != 40 || im.g.n_experts != 384 || im.cfg.remote_device >= 0) return true;
++    int64_t end = gp.c_bhalf;
++    for (const auto& j : gone) {
++        if (j[0] < mapped_slots || gp.arena.ptr(j[1], j[2])) continue;
++        const int64_t bytes = im.bl[(size_t) im.g.cls(j[1], j[2])];
++        if (bytes <= 0 || c.slot_room(j[0]) != (uint64_t) bytes || end < bytes) continue;
++        end -= bytes;
++        gp.saved_tail.push_back({j, end});
++    }
++    bool ok = true;
++    for (const auto& item : gp.saved_tail) {
++        const int32_t sl = item.id[0];
++        if (cudaMemcpyAsync(gp.c_bounce[1] + item.offset, c.device_slot(sl), c.slot_room(sl),
++                            cudaMemcpyDeviceToHost, (cudaStream_t) 0) != cudaSuccess) { ok = false; break; }
++    }
++    if (!gp.saved_tail.empty() && (cudaStreamSynchronize((cudaStream_t) 0) != cudaSuccess || !ok)) {
++        gp.saved_tail.clear();
++        return false;
++    }
++    return true;
++}
++
+ // Give back whole segments until the original reservation fits. No published
+ // layer ticket contains a device pointer. A lost candidate falls back to its
+ // own bounce slot. If shrinking fails, never reuse an ambiguous mapping.
+@@ -4218,6 +4265,14 @@ static void trim_prefix(Ds41MoeImpl& im, int64_t need, const char* why) {
+         const int64_t keep = c.slots_within(bound);
+         if (keep > 0 && keep < c.slots()) {
+             drain_retained(im);
++            // Before the first layer issues any tickets the same pinned
++            // queue can hold a suffix of the hidden prefix. Every later
++            // reservation retains priority over these optional copies.
++            if (im.gpu->saved_tail.empty() && seed_waves_available(im) &&
++                !save_file_tail(im, c, evicted_slots(im, c, keep), keep)) {
++                discard_prefix(im, "tail download failed");
++                return;
++            }
+             c.evict_from(keep);
+             std::string err;
+             if (c.shrink(bound, err) && c.slots() == keep && c.mapped_bytes() == bound) {
+@@ -4245,6 +4300,28 @@ void Ds41MoeTier::set_cache_enabled(bool on) {
+ }
+ 
+ #if defined(DS4_MOE_CUDA)
++#ifdef __linux__
++// Do not register before sizing the initial cache. Device page tables
++// can cost a slot. The original cudaMallocHost path handles failure.
++static bool pin_prompt_buffers(Gpu& gp) {
++    constexpr size_t bytes = 2 * Gpu::prompt_half;
++    if (!gp.c_bounce[0] && !gp.c_bounce[1] && (!gp.c_bhalf || (uint64_t) gp.c_bhalf == Gpu::prompt_half)) {
++        const double before = now_ms();
++        if (cudaHostRegister(gp.prompt_pages, bytes, cudaHostRegisterDefault) == cudaSuccess) {
++            gp.c_bhalf = Gpu::prompt_half;
++            gp.c_bounce[0] = (uint8_t*) gp.prompt_pages;
++            gp.c_bounce[1] = gp.c_bounce[0] + Gpu::prompt_half;
++            std::fprintf(stderr, "arena: registered prompt buffers in %.1f ms\n", now_ms() - before);
++            return true;
++        }
++        (void) cudaGetLastError();
++    }
++    munmap(gp.prompt_pages, bytes);
++    gp.prompt_pages = nullptr;
++    return false;
++}
++#endif
++
+ // A completed prompt leaves two pinned halves idle. Keep the same seed jobs, slots,
+ // counters and ranking. CPU readers only touch their parts; only the caller queues
+ // the ordered fills. The caller also drains the legacy stream before returning.
+@@ -4396,6 +4473,7 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
+     auto held = std::move(im_->retained);  // consume even on early failure
+     RetainedSeed matches;
+     int64_t reused = 0;
++    bool first_waves = false;
+ #endif
+     if (!remote_build(*im_, drop_excluded(*im_, ranked_all), err)) return false;
+     const std::vector<std::pair<int32_t, int32_t>> ranked = drop_remote(*im_, drop_excluded(*im_, ranked_all));
+@@ -4510,6 +4588,18 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
+             seed_guard.rollback = seed_waves_available(*im_);
+             if (keep_cache_mode()) im_->gpu->cache->set_segment_bytes((int64_t) 64 << 20);   // shrink_cache_for
+             if (!im_->gpu->cache->open_sized(sizes, im_->g.n_layers, im_->g.n_experts, err)) return false;
++#ifdef __linux__
++            // File-backed initial placement uses the existing wave queue
++            // as well. Keep host-copy preparation and custom tiers intact.
++            Gpu& gp = *im_->gpu;
++            if (gp.prompt_pages && !gp.c_bounce[0] && !gp.c_bounce[1] && !gp.c_bhalf &&
++                im_->cfg.arena_skip_resident && im_->cfg.chunk_mmq && im_->cfg.remote_device < 0 &&
++                im_->g.n_experts == 384 && im_->g.n_embd == 5120 && im_->g.top_k == 6 &&
++                !std::getenv("STRATA_SEED_HOST_MIB") && !wave_buffered() &&
++                pin_prompt_buffers(gp) && seed_waves_available(*im_)) {
++                seed_guard.rollback = first_waves = true;
++            }
++#endif
+         }
+     }
+     // Uniform blobs: open or reopen after release_cache(), including an explicit slot count with slot_gib=0.
+@@ -4562,7 +4652,7 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
+         std::vector<ArenaFill> arena_jobs;
+         bool waves = false, arena_failed = false;
+         const double tsb = now_ms();
+-        int64_t skipped = 0, file_saved = 0;
++        int64_t skipped = 0, file_saved = 0, from_tail = 0;
+         for (const auto& le : fill_order) {
+             if (filled >= want) break;
+             if (!im_->g.routed(le.first) || le.second < 0 || le.second >= im_->g.n_experts) continue;
+@@ -4576,8 +4666,15 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
+                 continue;
+             }
+             if (s < 0) break;
+-            if (const uint8_t* p = im_->gpu->arena.ptr(le.first, le.second)) {
+-                const int64_t bytes = im_->bl[(size_t) im_->g.cls(le.first, le.second)];
++            const int64_t bytes = im_->bl[(size_t) im_->g.cls(le.first, le.second)];
++            const uint8_t* p = im_->gpu->arena.ptr(le.first, le.second);
++            if (!p && reused) {
++                // Match the requested ID, never just its old slot number.
++                // Protect queue 1 until every upload has completed.
++                p = saved_tail_src(*im_->gpu, le.first, le.second, bytes);
++                if (p) ++from_tail;
++            }
++            if (p) {
+                 if (waves && seed_guard.rollback) {
+                     arena_jobs.push_back({s, p, bytes});
+                 } else {
+@@ -4593,6 +4690,9 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
+             ++filled;
+         }
+         if (reused) {
++            im_->gpu->saved_tail.clear();
++            if (seed_log && from_tail)
++                std::fprintf(stderr, "retain: served %lld seed reads from the pinned tail\n", (long long) from_tail);
+             if (skipped != reused || filled != want) { err = "seed: incomplete retained admissions"; return false; }
+             if (seed_log) std::fprintf(stderr, "retain: skipped %lld file and %lld RAM copies\n",
+                                        (long long) file_saved, (long long) (reused - file_saved));
+@@ -4618,11 +4718,11 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
+             };
+             // Use the shallow queue also after a partial LRU match if
+             // enough of the actual disk work can still use both drives.
+-            const bool shallow = reused > 0 && file && (reused == (int64_t) matches.ids.size()
++            const bool shallow = (reused > 0 || first_waves) && file && (reused == (int64_t) matches.ids.size()
+                                    ? file->seed_fully_mirrored(fjobs) : file->seed_mostly_mirrored(fjobs));
+             const size_t readers = shallow ? 5 : 8;
+             if (seed_log) std::fprintf(stderr, "seed waves: %zu readers\n", std::min(readers, fjobs.size()));
+-            if (!seed_file_waves(*im_, fjobs, terr, queue_arena, readers)) bad = true;
++            if (!seed_file_waves(*im_, fjobs, terr, queue_arena, readers, from_tail != 0)) bad = true;
+         } else {
+             const int nth = (int) std::min<size_t>(8, fjobs.size());
+             const int seed_dev = im_->cfg.cuda_device;
+@@ -9097,15 +9197,25 @@ static void layer_ra_stop(Gpu& gp) {
+ 
+ // Owner only. Neither the pointer nor the cache reaches the reader pool. The
+ // slot must be wholly mapped and exactly the required size, without padding.
+-static const uint8_t* retained_file_src(const Ds41MoeImpl& im, int64_t layer, int32_t e, int64_t bytes) {
+-    if (!im.retained || bytes <= 0 || !im.g.routed(layer) || e < 0 || e >= im.g.n_experts) return nullptr;
++static const uint8_t* retained_slot_src(const Ds41MoeImpl& im, int64_t layer, int32_t e, int64_t bytes) {
++    if (bytes <= 0 || !im.g.routed(layer) || e < 0 || e >= im.g.n_experts) return nullptr;
++    if (!im.retained) {
++        if (!im.parked_bytes || !im.gpu || !im.gpu->cache) return nullptr;
++        const auto& c = *im.gpu->cache;
++        for (const auto& j : im.shrunk) {
++            if (j[0] >= c.slots()) break;
++            if (j[1] == layer && j[2] == e && c.slot_room(j[0]) == (uint64_t) bytes)
++                return c.device_slot(j[0]);
++        }
++        return nullptr;
++    }
+     const auto& c = *im.retained;
+     const int32_t slot = c.slot_of(layer, e);
+     if (slot < 0 || slot >= c.slots() || c.slot_room(slot) != (uint64_t) bytes) return nullptr;
+     return c.device_slot(slot);
+ }
+ 
+-// A short prompt can also use the immutable copies saved for cache regrowth.
++// Both prompt paths can read the immutable copies saved for regrowth or reseed.
+ // Only the layer owner reads this list. Recheck after all reservations, since
+ // a later publication may have used more of the second pinned half.
+ static const uint8_t* saved_tail_src(const Gpu& gp, int64_t layer, int32_t e, int64_t bytes) {
+@@ -9186,7 +9296,7 @@ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t*
+         ra.ptr[nb] = gp.c_bounce[ra.half] + ra.offset;
+         // Keep the exact ticket and bounce reservation even for a D2D candidate.
+         // A zero capacity is a marker, never passed as a blob-source argument.
+-        const bool cached = retained_file_src(im, layer, ce.second, bl) || saved_tail_src(gp, layer, ce.second, bl);
++        const bool cached = retained_slot_src(im, layer, ce.second, bl) || saved_tail_src(gp, layer, ce.second, bl);
+         ra.cap[nb] = cached ? 0 : (size_t) b;
+         if (ra.cap[nb]) ra.gb += (double) bl / 1e9;
+         ra.offset += b;
+@@ -9227,7 +9337,7 @@ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t*
+                     if (!ra.bulk) {
+                         possible.erase(std::remove_if(possible.begin(), possible.end(), [&](const auto& j) {
+                             const int32_t e = (int32_t) j[2];
+-                            return retained_file_src(im, layer, e, im.bl[(size_t) im.g.cls(layer, e)]) != nullptr;
++                            return retained_slot_src(im, layer, e, im.bl[(size_t) im.g.cls(layer, e)]) != nullptr;
+                         }), possible.end());
+                         if (file->seed_mostly_mirrored(possible)) {
+                             possible.clear();
+@@ -9453,15 +9563,22 @@ static void exl3_chunk_launch(Gpu& gp, const std::vector<int32_t>& es, const std
+     }
+ }
+ 
+-// Kept-cache, single-device MMVQ calls: stream smaller groups through
+-// the two GPU halves. Every expert still uses the same MMVQ and writes
+-// to its own parts. The pinned reader queue keeps its original capacity.
+-static int64_t short_stage_saving(const Ds41MoeImpl& im, int64_t n) {
+-    if (!im.gpu || im.gpu->c_ready || !im.gpu->cache || im.cfg.no_cache || im.cfg.chunk_prestage ||
+-        im.cfg.remote_device >= 0 || im.gpu->rchunk || im.gpu->remote || im.g.has_exl3() ||
+-        im.g.n_experts != 384 || im.g.top_k != 6 || im.g.n_embd != 5120 || im.blob > (32LL << 20) ||
+-        n < 1 || n > 512 || !short_mmvq_on() || n * im.g.top_k >= pstage_rpe_min() * im.g.n_experts ||
+-        std::getenv("MIMO_CHUNK_STAGE_MIB")) return 0;
++// The file queue stays at its original pinned size. The GPU copies
++// can use smaller waves because each writes disjoint output parts.
++static bool compact_stage_ok(const Ds41MoeImpl& im) {
++    return im.gpu && !im.gpu->c_ready && !im.cfg.no_cache && !im.cfg.chunk_prestage &&
++           im.cfg.remote_device < 0 && !im.gpu->rchunk && !im.gpu->remote && !im.g.has_exl3() &&
++           im.g.n_experts == 384 && im.g.top_k == 6 && im.g.n_embd == 5120 &&
++           im.blob <= (32LL << 20) && !std::getenv("MIMO_CHUNK_STAGE_MIB");
++}
++
++static constexpr int64_t compact_stage_saving = 2LL * (1024 - 192) << 20;
++
++static int64_t stage_saving(const Ds41MoeImpl& im, int64_t n) {
++    if (im.parked_bytes) return compact_stage_saving;
++    if (!compact_stage_ok(im) || n < 1) return 0;
++    if (!im.gpu->cache) return im.retained && im.cfg.chunk_mmq ? compact_stage_saving : 0;
++    if (n > 512 || !short_mmvq_on() || n * im.g.top_k >= pstage_rpe_min() * im.g.n_experts) return 0;
+     return 2LL * (1024 - 384) << 20;
+ }
+ 
+@@ -9578,30 +9695,12 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+         if (gp.c_bhalf <= 0) gp.c_bhalf = gp.c_half;   // the pinned bounce halves persist; keep their size
+         else gp.c_bhalf = std::min<int64_t>(gp.c_bhalf, gp.c_half);   // a stage smaller than the bounce would overflow it
+ #ifdef __linux__
+-        if (gp.prompt_pages && gp.c_bounce[0] != gp.prompt_pages) {
+-            constexpr size_t bytes = 2 * Gpu::prompt_half;
+-            bool ready = false;
+-            if (!gp.c_bounce[0] && !gp.c_bounce[1] && (uint64_t) gp.c_bhalf == Gpu::prompt_half) {
+-                const double before = now_ms();
+-                if (cudaHostRegister(gp.prompt_pages, bytes, cudaHostRegisterDefault) == cudaSuccess) {
+-                    gp.c_bounce[0] = (uint8_t*) gp.prompt_pages;
+-                    gp.c_bounce[1] = gp.c_bounce[0] + Gpu::prompt_half;
+-                    ready = true;
+-                    std::fprintf(stderr, "arena: registered prompt buffers in %.1f ms\n", now_ms() - before);
+-                } else {
+-                    (void) cudaGetLastError();
+-                }
+-            }
+-            if (!ready) {
+-                munmap(gp.prompt_pages, bytes);
+-                gp.prompt_pages = nullptr;  // original cudaMallocHost path below
+-            }
+-        }
++        if (gp.prompt_pages && gp.c_bounce[0] != gp.prompt_pages) pin_prompt_buffers(gp);
+ #endif
+         // The DMA loop splits on c_half / SL. The independent host
+         // queue uses c_bhalf / BLA, including across later prompts.
+         if (wide) {
+-            const int64_t saved = short_stage_saving(im, n);
++            const int64_t saved = stage_saving(im, n);
+             if (saved) gp.c_half = std::min<int64_t>(gp.c_half, (1024LL << 20) - saved / 2);
+         }
+         // prestage: one device half holds a whole layer (every expert at the MMQ stride, <= blob + 1 MiB each)
+@@ -10263,7 +10362,12 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+             bool retained_copy = false;
+             const uint8_t* src;
+             if (i < nA) {
+-                src = gp.arena.ptr(layer, stream_e[i]);   // (arena_e: not prestaged)
++                // A logically evicted slot may have a second copy in
++                // the arena. Keep the arena's launch order, avoid PCIe.
++                const int32_t e = stream_e[i];
++                src = im.parked_bytes ? retained_slot_src(im, layer, e, BL) : nullptr;
++                retained_copy = src != nullptr;
++                if (!src) src = gp.arena.ptr(layer, e);
+             } else if (pf_slab >= 0) {
+                 const size_t k = i - nA;
+                 const int32_t q = im.cstage->idx[pf_slab][(size_t) order[2][k]];
+@@ -10322,7 +10426,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+                         std::fprintf(stderr, "retain: ticket disagrees with layer or class\n");
+                         return false;
+                     }
+-                    if (const uint8_t* p = retained_file_src(im, layer, e, BL)) {
++                    if (const uint8_t* p = retained_slot_src(im, layer, e, BL)) {
+                         src = p;
+                         retained_copy = true;
+                     } else if (const uint8_t* saved = saved_tail_src(gp, layer, e, BL)) {
+@@ -10360,9 +10464,9 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+                 ck(cudaMemcpyAsync(d, (const uint8_t*) gp.c_stage[1] + off, (size_t) BL,
+                                    cudaMemcpyDeviceToDevice, gp.s_cp), "prefix arena copy");
+             } else if (retained_copy) {
+-                ck(cudaMemcpyAsync(d, src, (size_t) BL, cudaMemcpyDeviceToDevice, gp.s_cp), "retain: file D2D");
++                ck(cudaMemcpyAsync(d, src, (size_t) BL, cudaMemcpyDeviceToDevice, gp.s_cp), "retain: slot D2D");
+                 im.retained_pending = true;
+-                ++cached_copies;
++                if (i >= nA) ++cached_copies;
+                 // Statistics only. Routing, the stream order and the MMQ descriptors stay unchanged.
+                 ent_hit += cnt[(size_t) stream_e[i]];
+                 ent_str -= cnt[(size_t) stream_e[i]];
+@@ -11013,6 +11117,7 @@ void Ds41MoeTier::release_for_batch(int64_t retain_bytes) {
+     (void) retain_bytes;
+ #if defined(DS4_MOE_CUDA)
+     drop_retained("release");
++    im_->parked_bytes = 0;
+     if (!im_->gpu || !im_->gpu->cache) return;
+     im_->gpu->saved_tail.clear();
+     const bool synced = cudaDeviceSynchronize() == cudaSuccess;   // no copy or kernel may still read a slot
+@@ -11095,7 +11200,9 @@ bool Ds41MoeTier::keep_cache_mode() {
+     return on;
+ }
+ 
+-int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool more, bool fixed) {
++int64_t Ds41MoeTier::parked_bytes() const { return im_->parked_bytes; }
++
++int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool more, bool fixed, int park_width) {
+ #if defined(DS4_MOE_CUDA)
+     // every refusal says why (s6: the first A/B never kept the cache and logged nothing)
+     if (!im_->gpu || !im_->gpu->cache) { err = "no VRAM cache"; return -1; }
+@@ -11125,9 +11232,12 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool
+     if (cudaDeviceSynchronize() != cudaSuccess) { err = "shrink_cache_for: device failed"; return -1; }
+     size_t fr = 0, tot = 0;
+     if (!fixed && cudaMemGetInfo(&fr, &tot) != cudaSuccess) { err = "shrink_cache_for: cudaMemGetInfo failed"; return -1; }
+-    const int64_t deficit = fixed ? need_bytes : need_bytes - (int64_t) fr;
++    // Compute the logical cut exactly as for the full-size stage, also
++    // for a second borrow. The smaller stage pays for the extra mappings.
++    const int64_t deficit = fixed ? need_bytes : need_bytes - (int64_t) fr - im_->parked_bytes;
+     if (deficit <= 0) return 0;
+-    const int64_t keep_bytes = c.bytes() - deficit;
++    const int64_t live = im_->parked_bytes ? im_->shrunk.front()[0] : c.slots();
++    const int64_t keep_bytes = c.bytes_of(live) - deficit;
+     if (keep_bytes <= 0) {   // the whole cache would go: release_cache is the same thing, done properly
+         err = "the batch needs the whole cache (deficit " + std::to_string(deficit >> 20) + " MiB, cache " +
+               std::to_string(c.bytes() >> 20) + " MiB)";
+@@ -11139,46 +11249,36 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool
+     const int64_t keep_boundary = keep_bytes / c.segment_bytes() * c.segment_bytes();
+     const int64_t keep = c.slots_within(keep_boundary);
+     if (keep <= 0) { err = "the batch needs every cache segment"; return -1; }
+-    const int64_t NX = im_->g.n_experts;
+-    std::vector<std::array<int32_t, 3>> gone;
+-    for (int64_t l = 0; l < im_->g.n_layers; ++l)
+-        for (int64_t e = 0; e < NX; ++e) {
+-            const int32_t sl = c.slot_of(l, e);
+-            if (sl >= keep) gone.push_back({sl, (int32_t) l, (int32_t) e});
+-        }
+-    std::sort(gone.begin(), gone.end());
++    auto gone = evicted_slots(*im_, c, keep);
++    // Start only on a complete, single-device cache. No admissions take
++    // place between the eviction below and regrow_cache. A further shrink
++    // moves the physical cut with the logical one and never maps new pages.
++    int64_t extra = im_->parked_bytes;
++    // A previous grow may have stopped short. Its pending records all
++    // start beyond the live prefix and therefore beyond the physical cut.
++    if (park_width > 0 && fixed && !more && c.resident() == live && im_->admitted == live &&
++        c.segment_bytes() == (64LL << 20) && im_->cfg.chunk_mmq && !im_->rebal && !im_->cstage &&
++        compact_stage_ok(*im_)) {
++        // Short prompts have already budgeted part of these bytes for
++        // their logical cache. Only the difference may stay hidden.
++        const int64_t credit = compact_stage_saving - stage_saving(*im_, park_width);
++        if (credit > 0 && keep_boundary + credit < c.mapped_bytes()) extra = credit;
++    }
++    const int64_t physical = keep_boundary + extra;
++    const int64_t mapped_slots = c.slots_within(physical);
+     // The cold end of the LRU can contain experts backed only by the
+     // file. Save them in idle pinned space both for regrowth and
+     // to avoid reading the same experts again during this prompt.
+-    Gpu& gp = *im_->gpu;
+-    if (!more) {
+-        gp.saved_tail.clear();
+-        gp.touched = 0;
+-        if (seed_waves_available(*im_) && gp.c_bhalf >= 2 * ((im_->blob + 4095) & ~int64_t(4095)) &&
+-            im_->g.n_layers == 40 && NX == 384 && im_->cfg.remote_device < 0) {
+-            int64_t end = gp.c_bhalf;
+-            for (const auto& j : gone) {
+-                if (gp.arena.ptr(j[1], j[2])) continue;
+-                const int64_t bytes = im_->bl[(size_t) im_->g.cls(j[1], j[2])];
+-                if (bytes <= 0 || c.slot_room(j[0]) != (uint64_t) bytes || end < bytes) continue;
+-                end -= bytes;
+-                gp.saved_tail.push_back({j, end});
+-            }
+-            bool ok = true;
+-            for (const auto& item : gp.saved_tail) {
+-                const int32_t sl = item.id[0];
+-                if (cudaMemcpyAsync(gp.c_bounce[1] + item.offset, c.device_slot(sl), c.slot_room(sl),
+-                                    cudaMemcpyDeviceToHost, (cudaStream_t) 0) != cudaSuccess) { ok = false; break; }
+-            }
+-            if (!gp.saved_tail.empty() && (cudaStreamSynchronize((cudaStream_t) 0) != cudaSuccess || !ok)) {
+-                gp.saved_tail.clear();
+-                err = "shrink_cache_for: tail download failed";
+-                return -1;
+-            }
+-        }
++    if (!more && !save_file_tail(*im_, c, gone, mapped_slots)) {
++        err = "shrink_cache_for: tail download failed";
++        return -1;
+     }
+     const int64_t n = c.evict_from(keep);
+-    if (!c.shrink(keep_boundary, err)) return -1;
++    if (!c.shrink(physical, err)) return -1;
++    im_->parked_bytes = extra;
++    if (extra && std::getenv("STRATA_SEED_LOG"))
++        std::fprintf(stderr, "retain: parked %lld slots in %lld MiB\n", (long long) (c.slots() - keep),
++                     (long long) (extra >> 20));
+     im_->admitted = im_->admitted > n ? im_->admitted - n : 0;
+     im_->pf_n = 0;   // staged prefetches may point at evicted experts' slots
+     if (!im_->shrunk.empty()) {
+@@ -11191,13 +11291,15 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool
+     im_->shrunk = std::move(gone);
+     return n;
+ #else
+-    (void) need_bytes; (void) err;
++    (void) need_bytes; (void) err; (void) park_width;
+     return -1;
+ #endif
+ }
+ 
+ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
+ #if defined(DS4_MOE_CUDA)
++    const int64_t parked_end = im_->parked_bytes && im_->gpu && im_->gpu->cache ? im_->gpu->cache->slots() : 0;
++    im_->parked_bytes = 0;
+     if (im_->shrunk.empty() || !im_->gpu || !im_->gpu->cache) { im_->shrunk.clear(); return 0; }
+     if (im_->cfg.cuda_device >= 0 && cudaSetDevice(im_->cfg.cuda_device) != cudaSuccess) {
+         err = "regrow_cache: cudaSetDevice failed"; im_->shrunk.clear(); return -1;
+@@ -11265,6 +11367,9 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
+         const auto& j = im_->shrunk[consumed];
+         if (j[0] >= c.slots()) break;   // a short grow (VRAM taken meanwhile): keep the tail for a later regrow
+         if (c.admit_at(j[1], j[2], j[0]) < 0) continue;   // re-admitted elsewhere meanwhile - leave the slot empty
++        // These exact slots were evicted logically, but never unmapped
++        // or written. Re-admit in the same order without an upload.
++        if (j[0] < parked_end) { ++added; continue; }
+         const int64_t BL = im_->bl[(size_t) im_->g.cls(j[1], j[2])];
+         const uint8_t* p = im_->gpu->arena.ptr(j[1], j[2]);
+         const bool defer_arena = p && waves && !fjobs.empty();
+@@ -11367,7 +11472,7 @@ int64_t Ds41MoeTier::cache_bytes() const {
+ #endif
+ }
+ 
+-void Ds41MoeTier::forget_shrunk() { im_->shrunk.clear(); }
++void Ds41MoeTier::forget_shrunk() { im_->parked_bytes = 0; im_->shrunk.clear(); }
+ 
+ void Ds41MoeTier::set_next_layer(int from, int to) { im_->nxt_from = from; im_->nxt_to = to; }
+ 
+@@ -11546,9 +11651,9 @@ void Ds41MoeTier::cancel_chunk_prefix() {
+ #endif
+ }
+ 
+-int64_t Ds41MoeTier::short_stage_bytes_saved(int64_t n) const {
++int64_t Ds41MoeTier::stage_bytes_saved(int64_t n) const {
+ #if defined(DS4_MOE_CUDA)
+-    return short_stage_saving(*im_, n);
++    return stage_saving(*im_, n);
+ #else
+     (void) n;
+     return 0;
+diff --git a/tools/v41/engine/ds41_moe.hpp b/tools/v41/engine/ds41_moe.hpp
+index ec36ecf53..8dfd66a69 100644
+--- a/tools/v41/engine/ds41_moe.hpp
++++ b/tools/v41/engine/ds41_moe.hpp
+@@ -692,8 +692,10 @@ public:
+     /// run_chunk_xdev can run: a GPU tier without a remote helper card.
+     bool chunk_xdev_ok() const;
+ 
+-    /// VRAM saved across both staging halves of a wide short MMVQ call.
+-    int64_t short_stage_bytes_saved(int64_t n) const;
++    /// VRAM saved across the two device staging halves for a wide call.
++    int64_t stage_bytes_saved(int64_t n) const;
++    /// Physically retained bytes already evicted from a kept cache.
++    int64_t parked_bytes() const;
+     /// For one wide prompt call. Start reading known file experts after the first dense span.
+     /// Pass the same ID base to run_chunk_xdev and cancel on all early returns.
+     bool chunk_prefix_ok(int64_t layer, int n) const;
+@@ -740,7 +742,7 @@ public:
+     /// shrunk for this batch - evict further tail slots (the batch's width came up short of the turn), regrow_cache
+     /// then refills both rounds.  `fixed` (STRATA_SERVE_KEEP_FIXED): evict the tail slots that hold `need_bytes`,
+     /// whatever is free now - the evicted set then follows from the batch alone, not from a free-VRAM reading.
+-    int64_t shrink_cache_for(int64_t need_bytes, std::string& err, bool more = false, bool fixed = false);
++    int64_t shrink_cache_for(int64_t need_bytes, std::string& err, bool more = false, bool fixed = false, int park_width = 0);
+     /// After that prompt: map the tail back and refill exactly the evicted experts into exactly their slots (from the
+     /// RAM arena, else the file).  Returns the number refilled, or -1 with `err`.
+     int64_t regrow_cache(std::string& err);
+-- 
+2.53.0
+

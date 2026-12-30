@@ -1,0 +1,918 @@
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 8505920dc..dd805e439 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -571,6 +571,24 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
+     }
+ }
+ 
++// The table path has packed 512-column F16 K/V rows and 8 warps.
++// Copy both 16 KiB panels while the selected row is in registers.
++template<int stride>
++static __device__ __forceinline__ void ds41_load_kv_panels(const half2 * K, half2 * tile, const int32_t * ids) {
++    static_assert(stride == 128, "DS41 FA512 panel stride");
++    const unsigned dst = ggml_cuda_cvta_generic_to_shared(tile);
++    const int lane = threadIdx.x;
++#pragma unroll
++    for (int t = 0; t < 4; ++t) {
++        const int i = threadIdx.y + 8*t;
++        const int row = ids[i];
++        const half2 * src = K + int64_t(max(0, row))*256 + 4*lane;
++        const unsigned base = dst + swizzle<stride*sizeof(half2), char>(i*stride*sizeof(half2) + 16*lane, i);
++        cp_async_cg_16<64>(base, src);
++        cp_async_cg_16<64>(base + 32*stride*sizeof(half2), src + 128);
++    }
++}
++
+ // The dedicated DS41 FA512 dispatch checks the alias, stride and mask.
+ // Stage two tiles, each with both K panels. The host allocates 100,384 bytes.
+ template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
+@@ -669,13 +687,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         __syncthreads();
+         if constexpr (!last_iter) {
+             half2 * next = tile_K + ((kb0+1) & 1)*tile_pitch;
++            if (indices) {
++                ds41_load_kv_panels<stride_tile_K>(K_h2, next, (const int32_t *) tile_Q + k_VKQ_0 + nbatch_fa);
++            } else {
+ #pragma unroll
+-            for (int panel = 0; panel < 2; ++panel) {
+-                if (indices) {
+-                    flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, true, false, true>
+-                        (K_h2 + panel*nbatch_K2, next + panel*nbatch_fa*stride_tile_K, nbatch_K2,
+-                         stride_K, k_VKQ_0 + nbatch_fa, nbatch_fa, indices);
+-                } else {
++                for (int panel = 0; panel < 2; ++panel) {
+                     flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, true, false, false>
+                         (K_h2 + panel*nbatch_K2, next + panel*nbatch_fa*stride_tile_K, nbatch_K2,
+                          stride_K, k_VKQ_0 + nbatch_fa, nbatch_fa, nullptr);
+@@ -1330,41 +1346,64 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+     // Q in registers is faster, but register pressure is the biggest bottleneck.
+     // The loading is done with decreasing granularity for D for better memory bandwidth.
+     const half2 scale_h2 = make_half2(scale, scale);
++    if constexpr (keep_panels) {
++        // ds41_fa512_k_view requires one query and two complete
++        // 32-head groups. Q and every row start are 16-byte aligned.
++        // Keep the original half conversion before the half multiply.
++        static_assert(ncols1 == 1 && ncols2 == 32 && nwarps == 8 && DKQ == 512);
++        static_assert(stride_tile_Q % 4 == 0);
++#pragma unroll
++        for (int c = threadIdx.y; c < 32; c += 8) {
++#pragma unroll
++            for (int k = threadIdx.x*4; k < 256; k += 128) {
++                alignas(16) float2 input[4];
++                alignas(16) half2 output[4];
++                ggml_cuda_memcpy_1<16>(input, Q_f2 + c*stride_Q2 + k);
++                ggml_cuda_memcpy_1<16>(input + 2, Q_f2 + c*stride_Q2 + k + 2);
++#pragma unroll
++                for (int u = 0; u < 4; ++u) {
++                    output[u] = scale_h2 * make_half2(input[u].x, input[u].y);
++                }
++                ggml_cuda_memcpy_1<16>(tile_Q + c*stride_tile_Q + k, output);
++            }
++        }
++    } else {
+ #pragma unroll
+-    for (int stride_k : {warp_size, warp_size/2, warp_size/4, warp_size/8}) {
+-        const int k0_start  = stride_k == warp_size ? 0 : DKQ/2 - (DKQ/2) % (2*stride_k);
+-        const int k0_stop   =                             DKQ/2 - (DKQ/2) % (1*stride_k);
+-        const int stride_jc = warp_size / stride_k;
++        for (int stride_k : {warp_size, warp_size/2, warp_size/4, warp_size/8}) {
++            const int k0_start  = stride_k == warp_size ? 0 : DKQ/2 - (DKQ/2) % (2*stride_k);
++            const int k0_stop   =                             DKQ/2 - (DKQ/2) % (1*stride_k);
++            const int stride_jc = warp_size / stride_k;
+ 
+-        if (k0_start == k0_stop) {
+-            continue;
+-        }
++            if (k0_start == k0_stop) {
++                continue;
++            }
+ 
+ #pragma unroll
+-        for (int jc0 = 0; jc0 < ncols; jc0 += nwarps*stride_jc) {
+-            const int jc = jc0 + threadIdx.y*stride_jc + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
++            for (int jc0 = 0; jc0 < ncols; jc0 += nwarps*stride_jc) {
++                const int jc = jc0 + threadIdx.y*stride_jc + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
+ 
+-            if (jc0 + nwarps*stride_jc > ncols && jc >= ncols) {
+-                break;
+-            }
++                if (jc0 + nwarps*stride_jc > ncols && jc >= ncols) {
++                    break;
++                }
+ 
+-            const int j = jc / ncols2;
+-            const int c = jc % ncols2;
++                const int j = jc / ncols2;
++                const int c = jc % ncols2;
+ 
+-            if ((ncols1 == 1 || jt*ncols1 + j < int(ne01.z)) && (ncols2 == 1 || zt_gqa*ncols2 + c < gqa_ratio)) {
++                if ((ncols1 == 1 || jt*ncols1 + j < int(ne01.z)) && (ncols2 == 1 || zt_gqa*ncols2 + c < gqa_ratio)) {
+ #pragma unroll
+-                for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+-                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
++                    for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
++                        const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+ 
+-                    const float2 tmp = Q_f2[(jt*ncols1 + j)*stride_Q1 + c*stride_Q2 + k];
+-                    tile_Q[jc*stride_tile_Q + k] = scale_h2 * make_half2(tmp.x, tmp.y);
+-                }
+-            } else {
++                        const float2 tmp = Q_f2[(jt*ncols1 + j)*stride_Q1 + c*stride_Q2 + k];
++                        tile_Q[jc*stride_tile_Q + k] = scale_h2 * make_half2(tmp.x, tmp.y);
++                    }
++                } else {
+ #pragma unroll
+-                for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+-                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
++                    for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
++                        const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+ 
+-                    tile_Q[jc*stride_tile_Q + k] = make_half2(0.0f, 0.0f);
++                        tile_Q[jc*stride_tile_Q + k] = make_half2(0.0f, 0.0f);
++                    }
+                 }
+             }
+         }
+@@ -1417,13 +1456,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+ 
+     if constexpr (keep_panels) {
+         half2 * first = tile_K + (kb0 & 1)*(2*nbatch_fa*stride_tile_K);
++        if (indices) {
++            ds41_load_kv_panels<stride_tile_K>(K_h2, first, indices + kb0*nbatch_fa);
++        } else {
+ #pragma unroll
+-        for (int panel = 0; panel < 2; ++panel) {
+-            if (indices) {
+-                flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, true, false, true>
+-                    (K_h2 + panel*nbatch_K2, first + panel*nbatch_fa*stride_tile_K, nbatch_K2,
+-                     stride_K, kb0*nbatch_fa, nbatch_fa, indices);
+-            } else {
++            for (int panel = 0; panel < 2; ++panel) {
+                 flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, true, false, false>
+                     (K_h2 + panel*nbatch_K2, first + panel*nbatch_fa*stride_tile_K, nbatch_K2,
+                      stride_K, kb0*nbatch_fa, nbatch_fa, nullptr);
+@@ -1431,6 +1468,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         }
+     }
+ 
++    // Q is in registers now. Use this space to stage table indices
++    // for later tiles. The first panel barrier protects shared reads.
++    if constexpr (keep_panels) {
++        static_assert(768*sizeof(int32_t) <= ncols*stride_tile_Q*sizeof(half2));
++        if (indices) {
++            // The table width is a multiple of 256 and ids are packed.
++            const int i = 4*(32*threadIdx.y + threadIdx.x);
++            if (i < ne11) {
++                cp_async_cg_16<64>(ggml_cuda_cvta_generic_to_shared(tile_Q + i), indices + i);
++            }
++        }
++    }
++
+     // Preload mask and K data for first iteration when using cp_async with multiple stages:
+     if constexpr (nstages > 1) {
+         static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
+diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
+index 8cf9dba8b..c6129dc88 100644
+--- a/ggml/src/ggml-cuda/getrows.cu
++++ b/ggml/src/ggml-cuda/getrows.cu
+@@ -624,15 +624,16 @@ static __device__ __forceinline__ uint4 ds41_kv_store_word(const ds41_kv8 & v) {
+     return bits;
+ }
+ 
+-template<bool table = false>
++template<bool table = false, bool window = false>
+ static __global__ void ds41_kv512_paired(
+         const char * __restrict__ a, const int32_t * __restrict__ ia,
+         const char * __restrict__ b, const int32_t * __restrict__ ib,
+         uint4 * __restrict__ dst, const int nb, const int m,
+-        const size_t nba1, const size_t nbb1, const int raw_rows = 128) {
++        const size_t nba1, const size_t nbb1, const int raw_rows = 128,
++        const uint32_t * __restrict__ used = nullptr) {
+     const int raw = table ? raw_rows : 128;
+     const int lane = threadIdx.x;
+-    const int j = 4 * blockIdx.x + threadIdx.y;
++    const int j = (table ? blockDim.y : 4) * blockIdx.x + threadIdx.y;
+     if (table && j >= m) return;
+     const int q = blockIdx.y;
+     uint4 * out = dst + 64 * (q*m + j);
+@@ -646,6 +647,21 @@ static __global__ void ds41_kv512_paired(
+                                __floats2half2_rn(v1.x, v1.y), __floats2half2_rn(v1.z, v1.w)}});
+         }
+     } else if (j < raw + nb) {
++        if constexpr (window) {
++            // The uncompressed SWA path supplies a single F16 padding
++            // source. Copy its bits even when the selected row is not zero.
++            const uint4 * src = (const uint4 *)(b + size_t(ib[q])*nbb1);
++            out[lane] = src[lane];
++            out[32 + lane] = src[32 + lane];
++            return;
++        }
++        if (table && used) {
++            // Each warp expands one row. Read the 64 group masks for
++            // this word and skip the row only if no query references it.
++            const uint32_t * group = used + 64 * ((j - raw) / 32);
++            const uint32_t bits = group[lane] | group[lane + 32];
++            if (!__any_sync(0xffffffffu, bits & (1u << ((j - raw) & 31)))) return;
++        }
+         const block_nvfp4 * src = (const block_nvfp4 *)(b + size_t(table ? j-raw : ib[nb*q + j - 128]) * nbb1);
+         // Adjacent lanes unpack complementary halves of the same eight bytes.
+         // Two 16 B/lane stores each cover 16 consecutive sectors.
+@@ -680,6 +696,29 @@ static __global__ void ds41_kv512_paired(
+     }
+ }
+ 
++// 64 groups of eight queries. Each group produces its own bitmap in
++// shared memory, so replay needs no additional clear or reduction kernel.
++static __global__ void ds41_kv_mark(
++        const int * ia, const int * ib, int * ids, int raw, int packed, uint32_t * used) {
++    extern __shared__ uint32_t bits[];
++    const int words = packed / 32;
++    for (int i = threadIdx.x; i < words; i += blockDim.x) bits[i] = 0;
++    __syncthreads();
++    for (int i = threadIdx.x; i < 8 * 768; i += blockDim.x) {
++        const int pos = blockIdx.x * (8 * 768) + i;
++        const int q = pos / 768, j = pos % 768;
++        const int row = j < 128 ? ia[q*128+j] : j < 640 ? raw + ib[q*512+j-128] : raw + packed;
++        ids[pos] = row;
++        // Include every selected key, even if the attention mask hides it.
++        if (row >= raw && row < raw + packed) {
++            const int key = row - raw;
++            atomicOr(&bits[key / 32], 1u << (key & 31));
++        }
++    }
++    __syncthreads();
++    for (int i = threadIdx.x; i < words; i += blockDim.x) used[i*64 + blockIdx.x] = bits[i];
++}
++
+ static __global__ void ds41_kv_indices(const int * ia, const int * ib, int * ids,
+                                          int m, int nb, int raw, int packed) {
+     const int j = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -703,12 +742,19 @@ static void dsv41_kv_gather_cuda(const ggml_tensor * a, const ggml_tensor * ia,
+     const int32_t * ib_d = (const int32_t *) ib->data;
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+     if constexpr (type_a == GGML_TYPE_F32) {
+-        if (b->type == GGML_TYPE_NVFP4 && ne0 == 512 && na == 128 && nb > 0 && nb <= 512 &&
+-                (m == 512 || m == 768) && m >= na + nb && n >= 1 && n <= 512 &&
+-                vec_a && uintptr_t(b->data) % 4 == 0 && b->nb[1] % 4 == 0 &&
+-                uintptr_t(dst->data) % 16 == 0 && WARP_SIZE == 32) {
++        const bool window = m == 256 && b->type == GGML_TYPE_F16 && nb == 1 &&
++                uintptr_t(b->data) % 16 == 0 && b->nb[1] % 16 == 0;
++        const bool packed = b->type == GGML_TYPE_NVFP4 && uintptr_t(b->data) % 4 == 0 && b->nb[1] % 4 == 0;
++        if ((window || packed) && ne0 == 512 && na == 128 && nb > 0 && nb <= 512 &&
++                (m == 256 || m == 512 || m == 768) && m >= na + nb && n >= 1 && n <= 512 &&
++                vec_a && uintptr_t(dst->data) % 16 == 0 && WARP_SIZE == 32) {
+             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+             if (cc == GGML_CUDA_CC_BLACKWELL && ggml_cuda_highest_compiled_arch(cc) == cc) {
++                if (window) {
++                    ds41_kv512_paired<false, true><<<block_nums, block_dims, 0, stream>>>((const char *) a->data, ia_d,
++                        (const char *) b->data, ib_d, (uint4 *) dst->data, nb, m, a->nb[1], b->nb[1]);
++                    return;
++                }
+                 ds41_kv512_paired<<<block_nums, block_dims, 0, stream>>>((const char *) a->data, ia_d,
+                     (const char *) b->data, ib_d, (uint4 *) dst->data, nb, m, a->nb[1], b->nb[1]);
+                 return;
+@@ -769,12 +815,24 @@ bool ggml_cuda_ds41_prepare_kv_table(ggml_backend_cuda_context & ctx, ggml_tenso
+     // most half as many F16 rows, including a dedicated zero row.
+     int * ids = (int *)dst->data;
+     uint4 * table = (uint4 *)(ids + m*n);
+-    ds41_kv_indices<<<dim3((m+255)/256,n),256,0,ctx.stream()>>>(
+-        (const int *)ia->data, (const int *)ib->data, ids, m, ib->ne[0], raw, packed);
++    // The masks follow the private F16 table and fit in the same scratch.
++    // Keep the original row numbers, window, zero padding and FA dispatch.
++    uint32_t * used = nullptr;
++    if (m == 768 && ib->ne[0] == 512 && (packed == 65536 || packed == 131072)) {
++        const size_t bytes = (packed / 32) * sizeof(uint32_t);
++        if (m*n*sizeof(int) + rows*512*sizeof(half) + 64*bytes > ggml_nbytes(dst)) return false;
++        used = (uint32_t *)(table + 64*rows);
++        ds41_kv_mark<<<64,512,bytes,ctx.stream()>>>(
++            (const int *)ia->data, (const int *)ib->data, ids, raw, packed, used);
++    } else {
++        ds41_kv_indices<<<dim3((m+255)/256,n),256,0,ctx.stream()>>>(
++            (const int *)ia->data, (const int *)ib->data, ids, m, ib->ne[0], raw, packed);
++    }
+     CUDA_CHECK(cudaGetLastError());
+-    ds41_kv512_paired<true><<<dim3((rows+3)/4),dim3(32,4),0,ctx.stream()>>>(
++    const int warps = used ? 8 : 4;
++    ds41_kv512_paired<true><<<dim3((rows+warps-1)/warps),dim3(32,warps),0,ctx.stream()>>>(
+         (const char *)a->data, nullptr, (const char *)b->data, nullptr, table,
+-        packed, rows, a->nb[1], b->nb[1], raw);
++        packed, rows, a->nb[1], b->nb[1], raw, used);
+     CUDA_CHECK(cudaGetLastError());
+     return true;
+ #else
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+index a1bb8a8c9..54c4a9793 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -363,6 +363,53 @@ static __device__ __forceinline__ void lightning_indexer_dots(
+ }
+ #endif
+ 
++#if CUDART_VERSION >= 12080 && __CUDA_ARCH__ == 1200
++// Eight lanes read one 128-component K. The 17 bytes of each block
++// start with E8M0. Its payload starts 1,2,3 or 4 bytes past word 4*b.
++// The last load of the last lane is word 16, still in this 68-byte row.
++struct indexer_octet {
++    uint32_t lo = 0, hi = 0, exp = 127;
++    __device__ __forceinline__ void load(const char * ptr, int lane) {
++        static_assert(sizeof(block_mxfp4) == 17 && QK_MXFP4 == 32, "MXFP4 key layout");
++        const int b = lane / 2;
++        const uint32_t * p = (const uint32_t *) ptr + 2 * lane;
++        lo = __funnelshift_rc(p[0], p[1], (b+1)*8);
++        hi = __funnelshift_rc(p[1], p[2], (b+1)*8);
++        exp = ((const block_mxfp4 *) ptr)[b].e;
++    }
++    template<bool grouped = false>
++    __device__ __forceinline__ void store(half * dst, int lane) const {
++        // E8M0 in [114,140] has an exact, normal half scale. Every nonzero
++        // scaled E2M1 value is an exact normal half, from 2^-14 to 49152.
++        const half2 scale = __half2half2(__ushort_as_half((exp-112u)<<10));
++        // In the grouped kernel, put the four low-nibble slices first
++        // and the high-nibble slices second. Eight lanes now store a
++        // contiguous 128-byte span. WMMA still needs natural K order.
++        const int d = grouped ? 8*lane : 32*(lane/2) + 8*(lane%2);
++#pragma unroll
++        for (int r = 0; r < 2; ++r) {
++            alignas(16) half2 out[4];
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                const uint32_t bits = i ? hi : lo;
++                const uint32_t digit = (bits >> (4*r)) & 0x0f0f0f0fu;
++                const uint32_t pairs = digit | (digit >> 4);
++                // Match kvalues_mxfp4[8] (+0) in the two bytes we consume.
++                constexpr uint32_t mask = 0x77777777u;
++                const uint32_t clean = pairs & (mask | ((pairs & mask) + mask));
++#pragma unroll
++                for (int j = 0; j < 2; ++j) {
++                    const auto pair = (__nv_fp4x2_storage_t)(clean >> (16*j));
++                    const half2 h = (half2)__nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1);
++                    out[2*i+j] = __hmul2(h, scale);
++                }
++            }
++            ggml_cuda_memcpy_1<16>(dst + d + (grouped ? 64 : 16)*r, out);
++        }
++    }
++};
++#endif
++
+ static __global__ void lightning_indexer_verify(
+         const indexer_query * packed, const float * Q, const char * K, const float * W,
+         const float * NV, float * dst, int n_kv, size_t nb1, size_t nbq1, size_t nbq2,
+@@ -379,14 +426,24 @@ static __global__ void lightning_indexer_verify(
+ 
+     // Match the original fallback boundary exactly, including partially visible tiles.
+     int unsafe = packed[row].unsafe;
++#if CUDART_VERSION >= 12080 && __CUDA_ARCH__ == 1200
++    indexer_octet words[2];
++#pragma unroll
++    for (int t = 0; t < 2; ++t) {
++        const int key = first + t*16 + tid/8;
++        if (key < n_kv && key < nvis) words[t].load(K + key * nbk2, tid % 8);
++        unsafe |= words[t].exp < 114 || words[t].exp > 140;
++    }
++#else
+     const int key = first + tid / 4;
+     if (tid < 128 && key < n_kv && key < nvis) {
+         const int e = ((const block_mxfp4 *) (K + key * nbk2))[tid % 4].e;
+         unsafe |= e < 114 || e > 140;
+     }
++#endif
+     if (__syncthreads_or(unsafe)) {
+         // Single stream, NV mask: the unused strides are multiplied by zero.
+-        lightning_indexer_vec<8, 32, 128, 32, GGML_TYPE_MXFP4>(
++        lightning_indexer_vec<4, 32, 128, 32, GGML_TYPE_MXFP4>(
+                 Q, K, W, nullptr, dst, 1, gridDim.y, n_kv,
+                 nb1, 0, 0, nbq1, nbq2, 0, 0, nbk2, 0, nbw1, 0, 0, nbm1, 0, 0, 1, NV);
+         return;
+@@ -396,8 +453,12 @@ static __global__ void lightning_indexer_verify(
+     __shared__ __align__(32) float dots[32][32];
+     __shared__ float weights[32];
+     if (tid < 32) weights[tid] = ((const float *) ((const char *) W + row * nbw1))[tid];
++#if CUDART_VERSION >= 12080 && __CUDA_ARCH__ == 1200
++    words[0].store(keys[tid / 8], tid % 8);
++    words[1].store(keys[16 + tid / 8], tid % 8);
++#else
+ #pragma unroll
+-    for (int i = tid; i < 32 * 32; i += 256) {
++    for (int i = tid; i < 32 * 32; i += 128) {
+         const int k = first + i / 32;
+         half * out = &keys[i / 32][4 * (i % 32)];
+         if (k < n_kv && k < nvis) {
+@@ -406,9 +467,10 @@ static __global__ void lightning_indexer_verify(
+             *(int2 *) out = make_int2(0, 0);
+         }
+     }
++#endif
+     __syncthreads();
+ 
+-    if (warp < 4) lightning_indexer_dots(packed, row, keys, dots, warp);
++    lightning_indexer_dots(packed, row, keys, dots, warp);
+     __syncthreads();
+     if (tid < 32 && first + tid < n_kv) {
+         float score = 0.0f;
+@@ -421,11 +483,12 @@ static __global__ void lightning_indexer_verify(
+ #endif
+ }
+ 
+-// Each lane reuses its Q fragments across adjacent 32-key tiles.
+-// Safety, fallback and masking remain independent for each tile.
+-// Keep enough independent CTAs for smaller tables.
+-static constexpr __host__ __device__ int lightning_indexer_tiles(int n_kv) {
+-    return n_kv >= 262144 ? 64 : n_kv >= 65536 ? 32 : n_kv >= 8192 ? 16 : 8;
++// Reuse each query across a short run of 32-key tiles. Keep more
++// independent CTAs for small batches and short tables.
++static constexpr int lightning_indexer_tiles(int n_kv, int groups) {
++    const int work = n_kv * groups;
++    return work >= 33554432 ? 64 : work >= 8388608 ? 32 : work >= 1048576 ? 16 :
++           work >= 524288 ? 8 : work >= 262144 ? 4 : 2;
+ }
+ struct indexer_pair_fragment {
+     uint2 q[8][2];
+@@ -445,7 +508,13 @@ static __device__ __forceinline__ void lightning_indexer_direct_pair(
+         const uint2 * q = fragment.q[s];
+ #pragma unroll
+         for (int t = 0; t < 2; ++t) {
+-            const uint32_t p = __cvta_generic_to_shared(&keys[t*16 + lane%16][16*s + 8*(lane/16)]);
++            // Recover logical slice order before each independent MMA.
++#if CUDART_VERSION >= 12080
++            const int offset = 16*(s/2) + 64*(s%2);
++#else
++            const int offset = 16*s;
++#endif
++            const uint32_t p = __cvta_generic_to_shared(&keys[t*16 + lane%16][offset + 8*(lane/16)]);
+             uint32_t a, b, c, d;
+             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                          : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "r"(p));
+@@ -479,7 +548,8 @@ static __device__ __forceinline__ void lightning_indexer_prompt_tile(
+         const indexer_pair_fragment & fragment, int first,
+         const indexer_query * packed, const float * Q, const char * K, const float * W,
+         const float * NV, float * dst, int n_kv, size_t nb1, size_t nbq1, size_t nbq2,
+-        size_t nbk2, size_t nbw1, size_t nbm1) {
++        size_t nbk2, size_t nbw1, size_t nbm1, int n_batch,
++        const float weights[4][32]) {
+ #if defined(TURING_MMA_AVAILABLE)
+     constexpr int ROWS = 4;
+     const int base = ROWS * blockIdx.y;
+@@ -494,17 +564,24 @@ static __device__ __forceinline__ void lightning_indexer_prompt_tile(
+         if (first < vis) {
+             active |= 1 << slot;
+             limit = fmaxf(limit, vis);
+-        } else if (tid < 32 && first+tid < n_kv) {
++        } else if (r < n_batch && tid < 32 && first+tid < n_kv) {
+             ((float *) ((char *) dst + r * nb1))[first+tid] = -INFINITY;
+         }
+     }
+     if (!active) return;
++#if CUDART_VERSION >= 12080 && __CUDA_ARCH__ == 1200
++    const int key = first + tid / 8;
++    indexer_octet words;
++    if (key < n_kv && key < limit) words.load(K + key * nbk2, tid % 8);
++    const int bad = words.exp < 114 || words.exp > 140;
++#else
+     const int key = first + tid / 4;
+     int bad = 0;
+     if (tid < 128 && key < n_kv && key < limit) {
+         const int e = ((const block_mxfp4 *) (K + key * nbk2))[tid % 4].e;
+         bad = e < 114 || e > 140;
+     }
++#endif
+     if (__syncthreads_or(bad | (active & fragment.unsafe))) {
+         limit = 0.0f;
+ #pragma unroll 1
+@@ -514,7 +591,7 @@ static __device__ __forceinline__ void lightning_indexer_prompt_tile(
+             const float vis = *(const float *) ((const char *) NV + r * nbm1);
+             if (__syncthreads_or(packed[r].unsafe || (bad && key < vis))) {
+                 lightning_indexer_vec<8, 32, 128, 32, GGML_TYPE_MXFP4>(
+-                        Q, K, W, nullptr, dst, 1, ROWS * gridDim.y, n_kv,
++                        Q, K, W, nullptr, dst, 1, n_batch, n_kv,
+                         nb1, 0, 0, nbq1, nbq2, 0, 0, nbk2, 0, nbw1, 0, 0, nbm1, 0, 0, 1, NV, r - blockIdx.y, first - 32*blockIdx.x);
+                 __syncthreads();
+                 active &= ~bit;
+@@ -523,13 +600,17 @@ static __device__ __forceinline__ void lightning_indexer_prompt_tile(
+             }
+         }
+         if (!active) return;
++#if CUDART_VERSION >= 12080 && __CUDA_ARCH__ == 1200
++        // An out-of-range exponent may have been visible only to
++        // queries just sent to vec. Keep that slot zero for MMA.
++        if (!(key < limit)) words = {};
++#endif
+     }
+     const int slot = threadIdx.y % ROWS;
+     const int row = base + slot;
+     const int warp = threadIdx.y % 4;
+     const int lane = threadIdx.x;
+-    const float nvis = *(const float *) ((const char *) NV + row * nbm1);
+-    float * scores = (float *) ((char *) dst + row * nb1);
++    const float nvis = row < n_batch ? *(const float *) ((const char *) NV + row * nbm1) : 0.f;
+ 
+     // Unpack the union once. Columns beyond a query's own limit are masked at the store.
+     __shared__ __align__(32) half keys[32][136];
+@@ -538,40 +619,21 @@ static __device__ __forceinline__ void lightning_indexer_prompt_tile(
+ #else
+     __shared__ __align__(32) float dots[ROWS][32][32];
+ #endif
+-    __shared__ float weights[ROWS][32];
+     const bool use = (active & (1 << slot)) != 0;
+-    if (threadIdx.y < ROWS && use) weights[slot][lane] = ((const float *) ((const char *) W + row * nbw1))[lane];
++#if CUDART_VERSION >= 12080 && __CUDA_ARCH__ == 1200
++    words.store<true>(keys[tid / 8], tid % 8);
++#else
+ #pragma unroll
+     for (int i = tid; i < 32 * 32; i += 256) {
+         const int k = first + i / 32;
+         half * out = &keys[i / 32][4 * (i % 32)];
+         if (k < n_kv && k < limit) {
+-#if CUDART_VERSION >= 12080 && __CUDA_ARCH__ == 1200
+-            // Checks above bound E8M0 to [114,140]. Every nonzero value
+-            // and its scale are therefore normal, exact half values.
+-            const int part = i % 8;
+-            const block_mxfp4 & x = ((const block_mxfp4 *) (K + k*nbk2))[(i/8)%4];
+-            const half2 scale = __half2half2(__ushort_as_half((unsigned(x.e)-112u)<<10));
+-            uint32_t bits;
+-            memcpy(&bits, x.qs + 4*(part%4), sizeof(bits));
+-            const uint32_t digit = (bits >> (4*(part/4))) & 0x0f0f0f0fu;
+-            const uint32_t pairs = digit | (digit >> 4);
+-            // kvalues_mxfp4[8] is positive zero. Only bytes 0 and 2 are used.
+-            constexpr uint32_t mask = 0x77777777u;
+-            const uint32_t clean = pairs & (mask | ((pairs & mask) + mask));
+-#pragma unroll
+-            for (int j = 0; j < 2; ++j) {
+-                const auto pair = (__nv_fp4x2_storage_t)(clean >> (16*j));
+-                const half2 h = (half2)__nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1);
+-                ((half2 *)out)[j] = __hmul2(h, scale);
+-            }
+-#else
+             dequantize_V_mxfp4<half, 4>(K + k * nbk2, out, 4 * (i % 32));
+-#endif
+         } else {
+             *(int2 *) out = make_int2(0, 0);
+         }
+     }
++#endif
+     __syncthreads();
+ 
+     const int qr = 2*(threadIdx.y/4);
+@@ -598,6 +660,7 @@ static __device__ __forceinline__ void lightning_indexer_prompt_tile(
+ #pragma unroll
+         for (int h = 0; h < 32; ++h) score += dots[slot][h][lane] * weights[slot][h];
+ #endif
++        float * scores = (float *) ((char *) dst + row * nb1);
+         scores[first + lane] = first + lane < nvis ? score + 0.0f : -INFINITY;
+     }
+ #else
+@@ -608,15 +671,16 @@ static __device__ __forceinline__ void lightning_indexer_prompt_tile(
+ static __global__ __launch_bounds__(256,2) void lightning_indexer_prompt(
+         const indexer_query * packed, const float * Q, const char * K, const float * W,
+         const float * NV, float * dst, int n_kv, size_t nb1, size_t nbq1, size_t nbq2,
+-        size_t nbk2, size_t nbw1, size_t nbm1) {
++        size_t nbk2, size_t nbw1, size_t nbm1, int n_batch, int tiles) {
+ #if defined(TURING_MMA_AVAILABLE)
+-    const int tiles = lightning_indexer_tiles(n_kv);
+     indexer_pair_fragment fragment;
+     const int start = 32*tiles*blockIdx.x;
++    // In a partial quartet, absent rows have zero visibility and no
++    // output. Unused MMA operands may borrow the last valid Q.
+     bool live = false;
+ #pragma unroll
+     for (int r = 0; r < 4; ++r) {
+-        const float vis = *(const float *) ((const char *) NV + (4*blockIdx.y+r)*nbm1);
++        const float vis = 4*blockIdx.y+r < n_batch ? *(const float *) ((const char *) NV + (4*blockIdx.y+r)*nbm1) : 0.f;
+         live |= start < vis;
+         fragment.visible[r] = vis;
+     }
+@@ -628,16 +692,23 @@ static __global__ __launch_bounds__(256,2) void lightning_indexer_prompt(
+             if (k < n_kv) {
+ #pragma unroll
+                 for (int r = 0; r < 4; ++r) {
+-                    ((float *) ((char *) dst + (4*blockIdx.y+r)*nb1))[k] = -INFINITY;
++                    if (4*blockIdx.y+r < n_batch) ((float *) ((char *) dst + (4*blockIdx.y+r)*nb1))[k] = -INFINITY;
+                 }
+             }
+         }
+         return;
+     }
++    // All tiles use the same weights. The first active tile's
++    // block-wide vote precedes every shared read.
++    __shared__ float weights[4][32];
++    const int owner = 4*blockIdx.y + threadIdx.y;
++    if (threadIdx.y < 4 && owner < n_batch) {
++        weights[threadIdx.y][threadIdx.x] = ((const float *) ((const char *) W + owner*nbw1))[threadIdx.x];
++    }
+     fragment.unsafe = 0;
+ #pragma unroll
+     for (int r = 0; r < 4; ++r) {
+-        if (packed[4*blockIdx.y+r].unsafe) fragment.unsafe |= 1 << r;
++        if (4*blockIdx.y+r < n_batch && packed[4*blockIdx.y+r].unsafe) fragment.unsafe |= 1 << r;
+     }
+ #if __CUDA_ARCH__ == 1200
+     const int warp = threadIdx.y % 4, lane = threadIdx.x;
+@@ -646,7 +717,7 @@ static __global__ __launch_bounds__(256,2) void lightning_indexer_prompt(
+     for (int s = 0; s < 8; ++s) {
+ #pragma unroll
+         for (int r = 0; r < 2; ++r) {
+-            ggml_cuda_memcpy_1<8>(&fragment.q[s][r], &packed[row+r].q[warp][s][lane/4][4*(lane%4)]);
++            ggml_cuda_memcpy_1<8>(&fragment.q[s][r], &packed[min(row+r, n_batch - 1)].q[warp][s][lane/4][4*(lane%4)]);
+         }
+     }
+ #endif
+@@ -656,7 +727,7 @@ static __global__ __launch_bounds__(256,2) void lightning_indexer_prompt(
+     for (int t = 0; t < tiles; ++t) {
+         const int first = 32*(tiles*blockIdx.x + t);
+         lightning_indexer_prompt_tile(fragment, first, packed, Q, K, W, NV, dst,
+-                                       n_kv, nb1, nbq1, nbq2, nbk2, nbw1, nbm1);
++                                       n_kv, nb1, nbq1, nbq2, nbk2, nbw1, nbm1, n_batch, weights);
+     }
+ #else
+     NO_DEVICE_CODE;
+@@ -1137,26 +1208,29 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+     } else if (n_embd == 128 && n_head == 32) {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+         if (!force_vec && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16 && (k->type != GGML_TYPE_MXFP4 || mx_wmma)) {
+-            // DS4.1 keeps the same per-tile fallback and accumulation order in both cases.
+-            // Pack and score on one stream before returning scratch to its pool for top-k.
++            // Check Q once per query and K once per 32-key fallback tile.
++            // Include short prompt tails and single-token steps on long tables.
+             const bool verify = dst->op_params[0] == 1 && n_batch > 1 && n_batch <= 16 && n_kv >= 4096;
+-            // A single 512-query span also covers the smaller, power-of-two key tables
+-            // while the prompt grows. Keep the original WMMA path for short tables.
+-            const bool prompt = dst->op_params[0] == 2 && n_batch == 512 &&
+-                    (n_kv == 4096 || n_kv == 8192 || n_kv == 16384 || n_kv == 32768 ||
+-                     n_kv == 65536 || n_kv == 131072 || n_kv == 262144 || n_kv == 524288);
+-            if ((verify || prompt) && k->type == GGML_TYPE_MXFP4 && nv_d && n_stream == 1 &&
+-                cc == GGML_CUDA_CC_BLACKWELL &&
++            const bool table = n_kv >= 1024 && n_kv <= 524288 && (n_kv & (n_kv - 1)) == 0;
++            const bool prompt = table && dst->op_params[0] == 2 && n_batch == 512;
++            const bool tail = table && (n_kv >= 8192 || n_batch >= 32) && n_batch > 0 && n_batch < 512 &&
++                              (dst->op_params[0] == 0 || (dst->op_params[0] == 1 && n_batch == 1));
++            if ((verify || prompt || tail) && k->type == GGML_TYPE_MXFP4 && nv_d && n_stream == 1 &&
++                cc == GGML_CUDA_CC_BLACKWELL && (uintptr_t) k_d % 4 == 0 && nbk2 % 4 == 0 &&
+                 (uintptr_t) q_d % 16 == 0 && nbq1 % 16 == 0 && nbq2 % 16 == 0) {
+                 ggml_cuda_pool_alloc<indexer_query> pack(ctx.pool(), n_batch);
+-                if (prompt) lightning_indexer_pack_query<true><<<n_batch, 256, 0, ctx.stream()>>>(q_d, nbq1, nbq2, pack.get());
+-                else lightning_indexer_pack_query<false><<<n_batch, 256, 0, ctx.stream()>>>(q_d, nbq1, nbq2, pack.get());
+-                if (prompt) {
+-                    const int width = 32*lightning_indexer_tiles(n_kv);
+-                    lightning_indexer_prompt<<<dim3((n_kv + width - 1) / width, n_batch / 4), dim3(32, 8), 0, ctx.stream()>>>(
+-                        pack.get(), q_d, k_d, w_d, nv_d, dst_d, n_kv, nb1, nbq1, nbq2, nbk2, nbw1, nbm1);
++                const int groups = (n_batch + 3)/4;
++                const bool share = table && n_batch >= 2 &&
++                        (n_kv == 524288 || (n_batch >= 4 && n_kv * groups >= 131072));
++                if (share) {
++                    const int tiles = lightning_indexer_tiles(n_kv, groups);
++                    const int width = 32*tiles;
++                    lightning_indexer_pack_query<true><<<n_batch, 256, 0, ctx.stream()>>>(q_d, nbq1, nbq2, pack.get());
++                    lightning_indexer_prompt<<<dim3((n_kv + width - 1) / width, groups), dim3(32, 8), 0, ctx.stream()>>>(
++                        pack.get(), q_d, k_d, w_d, nv_d, dst_d, n_kv, nb1, nbq1, nbq2, nbk2, nbw1, nbm1, n_batch, tiles);
+                 } else {
+-                    lightning_indexer_verify<<<dim3((n_kv + 31) / 32, n_batch), dim3(32, 8), 0, ctx.stream()>>>(
++                    lightning_indexer_pack_query<false><<<n_batch, 256, 0, ctx.stream()>>>(q_d, nbq1, nbq2, pack.get());
++                    lightning_indexer_verify<<<dim3((n_kv + 31) / 32, n_batch), dim3(32, 4), 0, ctx.stream()>>>(
+                         pack.get(), q_d, k_d, w_d, nv_d, dst_d, n_kv, nb1, nbq1, nbq2, nbk2, nbw1, nbm1);
+                 }
+                 return;
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 8b6850e7e..1b81c5139 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -259,6 +259,148 @@ static __global__ void top_k_radix_gather(
+ }
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// Descend the histogram. The first pass gives four adjacent bins to
++// each thread, the next two give one. Only the lane containing the
++// requested rank updates the prefix and the rank within its bin.
++template<int WIDTH>
++static __device__ __forceinline__ void ds41_select_digit(
++        const int * hist, int * sums, int & rank, int & size, uint32_t & prefix, int shift) {
++    const int t = threadIdx.x;
++    const int base = (1023 - t)*WIDTH;
++    const int target = rank;
++    int count = 0;
++#pragma unroll
++    for (int i = 0; i < WIDTH; ++i) count += hist[base+i];
++    const int scan = warp_prefix_inclusive_sum(count);
++    if ((t & 31) == 31) sums[t/32] = scan;
++    __syncthreads();
++    if (t < 32) {
++        const int v = sums[t];
++        sums[t] = warp_prefix_inclusive_sum(v) - v;
++    }
++    __syncthreads();
++    int r = target - sums[t/32] - (scan - count);
++    if (r > 0 && r <= count) {
++#pragma unroll
++        for (int i = WIDTH-1; i >= 0; --i) {
++            const int n = hist[base+i];
++            if (r > 0 && r <= n) {
++                rank = r;
++                size = n;
++                prefix |= uint32_t(base+i) << shift;
++            }
++            r -= n;
++        }
++    }
++    __syncthreads();
++}
++
++// One CTA per row. After finding the leading 12 bits of the cutoff,
++// cache all possible winners if they fit. Otherwise refine on the
++// original data. All 32 bits always participate in the selection.
++static __global__ __launch_bounds__(1024,1) void ds41_shortlist(
++        const float * __restrict__ x, int * __restrict__ ids, int ncols, int k) {
++    constexpr int CAP = 4096;
++    __shared__ int bins[CAP], digit[1024], sums[32];
++    __shared__ uint32_t keys[CAP], prefix;
++    __shared__ int rank, size, count, greater;
++    const int t = threadIdx.x, lane = t & 31, warp = t / 32;
++    const float * row = x + (size_t)blockIdx.x*ncols;
++    int * dst = ids + (size_t)blockIdx.x*k;
++    if (!t) {
++        rank = k;
++        count = greater = 0;
++        prefix = 0;
++    }
++#pragma unroll
++    for (int i = t; i < CAP; i += 1024) bins[i] = 0;
++    __syncthreads();
++
++    // Count masked keys separately to avoid serializing on the -inf bin.
++    constexpr uint32_t masked_key = 0x007fffffu;
++    int masked = 0;
++    for (int i = t; i < ncols/4; i += 1024) {
++        const float4 v = reinterpret_cast<const float4 *>(row)[i];
++        const float values[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const uint32_t key = top_k_float_to_ordered(values[j]);
++            if (key == masked_key) ++masked;
++            else atomicAdd(&bins[key >> 20], 1);
++        }
++    }
++    masked = warp_reduce_sum<32>(masked);
++    if (!lane && masked) atomicAdd(&bins[masked_key >> 20], masked);
++    __syncthreads();
++    ds41_select_digit<4>(bins, sums, rank, size, prefix, 20);
++
++    // Exactly k - rank keys have a higher prefix. Copy them and the
++    // selected bin only when the entire set fits.
++    // Reuse the first histogram for their original column numbers.
++    int * cols = bins;
++    bool compact = false;
++#pragma unroll
++    for (int shift = 10; shift >= 0; shift -= 10) {
++        if (!compact && size + k - rank <= CAP) {
++            for (int i = t; i < ncols/4; i += 1024) {
++                const float4 v = reinterpret_cast<const float4 *>(row)[i];
++                const float values[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const uint32_t key = top_k_float_to_ordered(values[j]);
++                    if (key >= prefix) {
++                        const int p = atomicAdd(&count, 1);
++                        keys[p] = key;
++                        cols[p] = i*4+j;
++                    }
++                }
++            }
++            compact = true;
++        }
++        digit[t] = 0;
++        __syncthreads();
++        const uint32_t mask = 0xffffffffu << (shift+10);
++        const int stop = compact ? count : ncols;
++        for (int i = t; i < stop; i += 1024) {
++            const uint32_t key = compact ? keys[i] : top_k_float_to_ordered(row[i]);
++            if ((key & mask) == prefix) atomicAdd(&digit[(key >> shift) & 1023u], 1);
++        }
++        __syncthreads();
++        ds41_select_digit<1>(digit, sums, rank, size, prefix, shift);
++    }
++
++    if (compact && size == 1) {
++        for (int i = t; i < count; i += 1024) {
++            const uint32_t key = keys[i];
++            if (key >= prefix) dst[key == prefix ? k-1 : atomicAdd(&greater, 1)] = cols[i];
++        }
++        return;
++    }
++
++    // Same tie policy as top_k_radix_gather. The lowest columns win,
++    // in column order, after all strictly greater keys. Each warp has
++    // a contiguous stripe of whole tiles. ncols is a multiple of 1024.
++    const int width = ncols/32, start = warp*width;
++    int ties = 0;
++    for (int i = start + lane; i < start+width; i += 32) {
++        const uint32_t key = top_k_float_to_ordered(row[i]);
++        if (key > prefix) dst[atomicAdd(&greater, 1)] = i;
++        ties += key == prefix;
++    }
++    ties = warp_reduce_sum<32>(ties);
++    if (!lane) sums[warp] = ties;
++    __syncthreads();
++    int pos = warp_reduce_sum<32>(lane < warp ? sums[lane] : 0);
++    const int end = min(pos + ties, rank);
++    for (int i = start + lane; i < start+width && pos < end; i += 32) {
++        const bool tie = top_k_float_to_ordered(row[i]) == prefix;
++        const uint32_t bits = __ballot_sync(0xffffffffu, tie);
++        const int p = pos + __popc(bits & ((1u << lane) - 1u));
++        if (tie && p < end) dst[k-rank+p] = i;
++        pos += __popc(bits);
++    }
++}
++
+ // DS41 long-context indexer. Each row has exactly 64 blocks, with no tail.
+ // At each byte the previous histogram tells us if this block has any keys
+ // left. The selected byte is read before recycling the same histogram.
+@@ -267,7 +409,7 @@ static __global__ void ds41_radix64_histogram(
+         const float * __restrict__ src,
+         const top_k_radix_state * __restrict__ states,
+         int * __restrict__ histograms, int shift) {
+-    static_assert(NCOLS == 65536 || NCOLS == 131072, "DS41 indexer width");
++    static_assert(NCOLS == 65536 || NCOLS == 131072 || NCOLS == 262144 || NCOLS == 524288, "DS41 indexer width");
+     constexpr int block_cols = NCOLS / 64;
+     const int rb = blockIdx.x;
+     const int row = rb / 64;
+@@ -309,7 +451,7 @@ static __global__ void ds41_radix64_histogram(
+ // order. Exactly one lane crosses the rank, including in a run of ties.
+ __launch_bounds__(1024, 1)
+ static __global__ void ds41_radix64_select(
+-        const int * __restrict__ histograms, top_k_radix_state * __restrict__ states, int shift) {
++        const int * __restrict__ histograms, top_k_radix_state * __restrict__ states, int shift, int k) {
+     const int row = blockIdx.x;
+     __shared__ int parts[1024];
+     __shared__ int warp_counts[8];
+@@ -317,7 +459,7 @@ static __global__ void ds41_radix64_select(
+ 
+     const int t = threadIdx.x;
+     if (t == 0) {
+-        rank = shift == 24 ? 512 : states[row].rank;
++        rank = shift == 24 ? k : states[row].rank;
+     }
+     int sum = 0;
+     #pragma unroll
+@@ -366,7 +508,7 @@ static __global__ void ds41_radix64_select(
+ 
+ template <int NCOLS>
+ static void ds41_radix64_cuda(
+-        ggml_cuda_pool & pool, const float * src, int * dst, int nrows, cudaStream_t stream) {
++        ggml_cuda_pool & pool, const float * src, int * dst, int nrows, int k, cudaStream_t stream) {
+     ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, nrows);
+     ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) nrows * 64 * 256);
+     top_k_radix_state * states = states_alloc.get();
+@@ -375,17 +517,18 @@ static void ds41_radix64_cuda(
+     const dim3 row_grid(nrows * 64);
+     for (int shift = 24; shift >= 0; shift -= 8) {
+         ds41_radix64_histogram<NCOLS><<<row_grid, 256, 0, stream>>>(src, states, histograms, shift);
+-        ds41_radix64_select<<<nrows, 1024, 0, stream>>>(histograms, states, shift);
++        ds41_radix64_select<<<nrows, 1024, 0, stream>>>(histograms, states, shift, k);
+     }
+     top_k_radix_gather<256, 8><<<row_grid, 256, 0, stream>>>(
+-        src, dst, histograms, states, NCOLS, NCOLS / 64, 512, 64);
++        src, dst, histograms, states, NCOLS, NCOLS / 64, k, 64);
+ }
+ 
+-static bool ds41_radix64_eligible(
++static bool ds41_selection_eligible(
+         const ggml_backend_cuda_context & ctx, int device, const ggml_tensor * src, const ggml_tensor * dst,
+         int64_t ncols, int64_t nrows, int64_t k) {
+-    if ((ncols != 65536 && ncols != 131072) || !((nrows >= 3 && nrows <= 7) || nrows == 512) ||
+-            k != 512 || ctx.device != device || dst->op != GGML_OP_TOP_K ||
++    if (ncols < 4096 || ncols > 524288 || (ncols & (ncols - 1)) || nrows < 3 || nrows > 512 ||
++            (k != 512 && !(k == 2048 && ncols <= 65536)) ||
++            ctx.device != device || dst->op != GGML_OP_TOP_K ||
+             src->ne[1] != nrows || dst->ne[1] != nrows ||
+             src->ne[2] != 1 || src->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+             !ggml_is_contiguous(dst) || !src->data || !dst->data ||
+@@ -506,13 +649,24 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+-        if (ds41_radix64_eligible(ctx, device, src0, dst, ncols, nrows, k)) {
+-            if (ncols == 65536) {
+-                ds41_radix64_cuda<65536>(pool, src0_d, dst_d, (int) nrows, stream);
+-            } else {
+-                ds41_radix64_cuda<131072>(pool, src0_d, dst_d, (int) nrows, stream);
++        if (ds41_selection_eligible(ctx, device, src0, dst, ncols, nrows, k)) {
++            // Narrow rows or many queries favour one CTA per row.
++            // A few wide rows with clustered scores can take several
++            // full passes, so distribute those rows over 64 CTAs.
++            if ((reinterpret_cast<uintptr_t>(src0_d) % alignof(float4)) == 0 &&
++                    (ncols <= 32768 || nrows >= ncols / 2048)) {
++                ds41_shortlist<<<nrows, 1024, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
++                return;
++            }
++            if (ncols >= 65536) {
++                switch (ncols) {
++                    case  65536: ds41_radix64_cuda< 65536>(pool, src0_d, dst_d, (int) nrows, (int) k, stream); break;
++                    case 131072: ds41_radix64_cuda<131072>(pool, src0_d, dst_d, (int) nrows, (int) k, stream); break;
++                    case 262144: ds41_radix64_cuda<262144>(pool, src0_d, dst_d, (int) nrows, (int) k, stream); break;
++                    case 524288: ds41_radix64_cuda<524288>(pool, src0_d, dst_d, (int) nrows, (int) k, stream); break;
++                }
++                return;
+             }
+-            return;
+         }
+ #endif
+         top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);

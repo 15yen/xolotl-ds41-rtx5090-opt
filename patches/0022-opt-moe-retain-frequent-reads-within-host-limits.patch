@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Wed, 30 Dec 2026 23:40:16 +0900
+Subject: [PATCH 22/22] opt(moe): retain frequent reads within host limits
+
+---
+ tools/v41/engine/ds41_moe.cpp | 50 ++++++++++++++++++++++++++++++++++++-------
+ tools/v41/engine/ds41_moe.hpp |  6 +++---
+ 2 files changed, 45 insertions(+), 11 deletions(-)
+
+diff --git a/tools/v41/engine/ds41_moe.cpp b/tools/v41/engine/ds41_moe.cpp
+index b3b7a4701..9fd8407cb 100644
+--- a/tools/v41/engine/ds41_moe.cpp
++++ b/tools/v41/engine/ds41_moe.cpp
+@@ -1579,6 +1579,9 @@ struct Ds41MoeImpl {
+     std::unique_ptr<strata::core::ExpertCache> retained;
+     // Only the owner submits copies and controls the lifetime of the source.
+     bool retained_pending = false;
++    // Owner-only, first wide batch. These counts never enter routing.
++    bool observe_files = false;
++    std::vector<std::array<int64_t, 3>> observed_files;
+     std::unique_ptr<ChunkStage> cstage;   ///< chunk_prefetch: the two pinned slabs
+ #endif
+     std::unique_ptr<Rebal> rebal;         ///< STRATA_ARENA_REBAL (null = off)
+@@ -4771,6 +4774,13 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
+             err = terr.empty() ? "seed: pinned buffer allocation failed" : terr;
+             return false;
+         }
++        if (first_waves && file && !im_->rebal && !std::getenv("STRATA_SEED_HOST_MIB") &&
++            im_->g.n_layers == 40 && im_->g.n_experts == 384 && im_->g.n_embd == 5120) {
++            try {
++                im_->observed_files.reserve((size_t) im_->g.n_layers * im_->g.n_experts);
++                im_->observe_files = true;
++            } catch (const std::bad_alloc&) {} // optional, ordinary reads continue
++        }
+         seed_guard.rollback = false;
+         im_->admitted = filled;
+         return true;
+@@ -9803,6 +9813,18 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+         slot_e[(size_t) e] = sl;
+         order[sl >= 0 ? 0 : gp.arena.ptr(layer, e) ? 1 : 2].push_back((int32_t) e);
+     }
++    // Reserve no space for experts already backed by GPU or arena.
++    // Snapshot IDs only. A later full read can fill each copy once.
++    if (wide && im.observe_files) {
++        auto& seen = im.observed_files;
++        if (layer == 0 && first_pass) seen.clear();
++        for (int32_t e : order[2]) {
++            if (seen.size() == seen.capacity()) break;
++            const int64_t bytes = im.bl[(size_t) im.g.cls(layer, e)];
++            if (!retained_slot_src(im, layer, e, bytes) && !saved_tail_src(gp, layer, e, bytes))
++                seen.push_back({-(int64_t) cnt[(size_t) e], layer, e});
++        }
++    }
+     // When routing arrives in spans, late low IDs would hold up an
+     // entire wave of earlier reads. Keep each file run in reader order.
+     // The scatter below still targets the original (token, top-k) entry.
+@@ -10698,6 +10720,15 @@ bool chunk_classes(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+ #ifdef STRATA_XOLP2P
+     p2p_layer_stop(*im.gpu);
+ #endif
++    if (im.observe_files && layer + 1 == im.g.n_layers && !im.observed_files.empty()) {
++        // All read-ahead workers have joined. Only the blob source owns
++        // the immutable copies. Decoder and prompt readers share them.
++        std::sort(im.observed_files.begin(), im.observed_files.end());
++        if (auto* file = dynamic_cast<Ds41FileBlobs*>(im.blobs))
++            file->prepare_seed_copies(im.observed_files, true);
++        im.observe_files = false;
++        std::vector<std::array<int64_t, 3>>().swap(im.observed_files);
++    }
+     chunk_pstage_next(im, layer, n);
+     return true;
+ }
+@@ -12218,15 +12249,18 @@ struct Ds41FileBlobs::SeedCopies {
+     std::unique_ptr<Entry[]> slots;
+     std::unique_ptr<uint8_t[]> storage;
+ };
+-void Ds41FileBlobs::prepare_seed_copies(const std::vector<std::array<int64_t, 3>>& jobs) {
++void Ds41FileBlobs::prepare_seed_copies(const std::vector<std::array<int64_t, 3>>& jobs, bool demand) {
+     const char* opt = std::getenv("STRATA_SEED_HOST_MIB");
+-    if (!opt || !part_direct_) return;
++    if ((!opt && !demand) || !part_direct_) return;
+     std::call_once(prepare_once_, [&] {
+-        const int64_t mib = std::atoll(opt);
++        // Never pin this opt-in or opportunistic storage. For demand
++        // copies leave 7 GiB on the host and 5 GiB under the unit limit,
++        // in addition to the private 2 GiB. Fall back to normal reads.
++        const int64_t mib = demand ? 2048 : std::atoll(opt);
+         if (mib <= 0 || mib > (int64_t) (SIZE_MAX >> 20)) return;
+         const size_t budget = (size_t) mib << 20;
+         const uint64_t avail = ds41_sys::mem_available_bytes();
+-        if (!ds41_sys::optional_host_fits(budget, 4ull << 30, 3ull << 30)) {
++        if (!ds41_sys::optional_host_fits(budget, (demand ? 7ull : 4ull) << 30, (demand ? 5ull : 3ull) << 30)) {
+             std::fprintf(stderr, "seed host: no headroom for %lld MiB\n", (long long) mib);
+             return;
+         }
+@@ -12234,14 +12268,14 @@ void Ds41FileBlobs::prepare_seed_copies(const std::vector<std::array<int64_t, 3>
+             const size_t count = (size_t) (g_.n_layers*g_.n_experts);
+             auto p = std::make_unique<SeedCopies>();
+             p->slots.reset(new SeedCopies::Entry[count]);
+-            // Exclude the device prefix once in original order. Stable priority
+-            // changes only the duplicate set, never the seed jobs or their order.
++            // Only the seed list includes the device prefix. The demand
++            // list is already filtered and sorted by observed frequency.
+             size_t begin = 0, skipped = 0;
+-            while (begin < jobs.size() && skipped < (3ull << 30)) {
++            while (!demand && begin < jobs.size() && skipped < (3ull << 30)) {
+                 const auto& j = jobs[begin++];
+                 skipped += expert_bytes(j[1], j[2]);
+             }
+-            const bool tail = seed_tail_ > 0 && seed_tail_ < g_.n_layers;
++            const bool tail = !demand && seed_tail_ > 0 && seed_tail_ < g_.n_layers;
+             size_t used = 0, selected = 0, tail_bytes = 0;
+             for (int pass = 0; pass < (tail ? 2 : 1); ++pass) {
+                 for (size_t i = begin; i < jobs.size(); ++i) {
+diff --git a/tools/v41/engine/ds41_moe.hpp b/tools/v41/engine/ds41_moe.hpp
+index 8dfd66a69..57b2577e9 100644
+--- a/tools/v41/engine/ds41_moe.hpp
++++ b/tools/v41/engine/ds41_moe.hpp
+@@ -272,15 +272,15 @@ private:
+ /// cache; no mmap of the 150 GiB file).  `geom()` is the per-expert-class geometry for the tier.
+ class Ds41FileBlobs : public Ds41BlobSource {
+ public:
+-    // Optional duplicates of immutable data already read during initial seed.
++    // Optional duplicates of immutable data from the seed or later file reads.
+     // This is below routing, admission, eviction and tier accounting.
+     // Configure once before seeding. Zero preserves rank order.
+     void prefer_seed_tail(int64_t first_layer) { seed_tail_ = first_layer; }
+-    void prepare_seed_copies(const std::vector<std::array<int64_t, 3>>& jobs);
++    void prepare_seed_copies(const std::vector<std::array<int64_t, 3>>& jobs, bool demand = false);
+     bool arena_primary(int64_t layer, int64_t expert) const {
+         const size_t k = (size_t)(layer*g_.n_experts + expert);
+         return part_direct_ && direct_ok_ && pfd_ >= 0 && !x3_experts_ &&
+-               k < poff_.size() && poff_[k] != ~0ull && !published_.load(std::memory_order_acquire);
++               k < poff_.size() && poff_[k] != ~0ull && !has_seed_copy(layer, expert);
+     }
+     bool arena_mirror(int64_t layer, int64_t expert) const {
+         const size_t k = (size_t)(layer*g_.n_experts + expert);
+-- 
+2.53.0
+

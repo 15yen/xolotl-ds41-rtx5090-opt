@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Wed, 30 Dec 2026 23:40:16 +0900
+Subject: [PATCH 20/22] opt(moe): submit short transfers in read order
+
+---
+ tools/v41/engine/ds41_moe.cpp | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/tools/v41/engine/ds41_moe.cpp b/tools/v41/engine/ds41_moe.cpp
+index 1cddcce03..b217ef191 100644
+--- a/tools/v41/engine/ds41_moe.cpp
++++ b/tools/v41/engine/ds41_moe.cpp
+@@ -9704,6 +9704,18 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+         slot_e[(size_t) e] = sl;
+         order[sl >= 0 ? 0 : gp.arena.ptr(layer, e) ? 1 : 2].push_back((int32_t) e);
+     }
++    // When routing arrives in spans, late low IDs would hold up an
++    // entire wave of earlier reads. Keep each file run in reader order.
++    // The scatter below still targets the original (token, top-k) entry.
++    const bool small_waves = wide && use_mmq && n > 512 && n <= 2560 &&
++        gp.lra && gp.lra->layer == layer && gp.lra->expected_n == n &&
++        !rmask && !im.remote && !gp.remote && !im.g.has_exl3();
++    if (small_waves) {
++        const auto& ticket = gp.lra->idx;
++        std::sort(order[2].begin(), order[2].end(), [&](int32_t a, int32_t b) {
++            return ticket[(size_t) a] < ticket[(size_t) b];
++        });
++    }
+     if (first_pass) rebal_count(im, layer, ids, NE);   // the conversation-adaptive arena's usage counts (all classes)
+     // STRATA_ROUTE_LOG=<file> (diagnostic, off by default): every routed expert of this batch pass with its tier
+     // (0 VRAM cache, 1 RAM arena, 2 file) and token count - turnbench's cross-turn overlap analysis reads it
+@@ -10124,7 +10136,8 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+     }
+     static const bool p2p_verify = p2p_env("STRATA_P2P_PROMPT_VERIFY");
+ #endif
+-    const int64_t per_half = std::max<int64_t>(1, gp.c_half / SL);
++    int64_t per_half = std::max<int64_t>(1, gp.c_half / SL);
++    if (small_waves && use_ra) per_half = std::min<int64_t>(per_half, 10);
+     // bounce slots 4 KiB apart (the halves are page-aligned): a whole-blob or part read lands in place (wave_buffered)
+     const int64_t BLA = (BL + 4095) & ~(int64_t) 4095;
+     const size_t slots_half = (size_t) std::max<int64_t>(1, gp.c_bhalf / BLA), cap = 2 * slots_half;
+-- 
+2.53.0
+
