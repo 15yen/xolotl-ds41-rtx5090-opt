@@ -22,7 +22,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 XOLOTL_BASE="9325d07c0442c4478e37bdb08be7552303f2bdc3"
 LLAMA_BASE="6050b467c07a95c7b87debd4ddac2f8ba8d9b807"
-EXPECTED_PATCH_COUNT=12
+EXPECTED_PATCH_COUNT=16
 LLAMA_PATCH_NAME="llama.cpp-6050b467-full.patch"
 
 declare -A EXPECTED_SHA256=(
@@ -38,7 +38,11 @@ declare -A EXPECTED_SHA256=(
   ["0010-opt-prefill-improve-MMQ-dense-and-Engram-paths.patch"]="4128ba84818d866b2b314b19343f53c8a936eac2a10d0daf8106e134e4e2c840"
   ["0011-opt-dspark-cache-converted-draft-weights.patch"]="e23f3ef2d1b08a707eb9ba6a7bd30e02adead773c5e24eb8e64a8c8ca3ef2bf3"
   ["0012-opt-moe-reuse-transfers-and-bound-host-retention.patch"]="88c610bd444579f5a16fa9b71ff74972de2cefe956dfbc9ed8a61a4cf85bc14f"
-  ["llama.cpp-6050b467-full.patch"]="b5d6fb78e6084c8179ba7234f3bdd9a0c8cb8ee3c55ff829bb34b097e16d83bf"
+  ["0013-opt-prefill-share-inputs-and-pack-Engram-transfers.patch"]="b0720cc41f66a77ee48d3ea0f97d6d5bf0cca0e6d1e5b318f0062dbcd97a5973"
+  ["0014-opt-moe-overlap-reads-and-restore-expert-cache-slots.patch"]="4e14d4b7d768a3038974b6624ff0b5a76cdbde4fbded187b54bd9ead6167edcf"
+  ["0015-opt-dspark-overlap-loading-and-speed-up-sampling.patch"]="8ad399161888503345971231069a430625f806d48f5bab0315646a6223668e3b"
+  ["0016-opt-decode-reuse-history-and-tune-draft-length.patch"]="dcfd16769737b59622035c61140e7e6c8d4c6b9f3049b0cf519d8e949028ddb7"
+  ["llama.cpp-6050b467-full.patch"]="b42b6e2377d9e4e0db81eba59168f5b0f4999ab688421c5c8709b7bbabc1aa27"
 )
 
 PATCH_NAMES=(
@@ -54,6 +58,10 @@ PATCH_NAMES=(
   "0010-opt-prefill-improve-MMQ-dense-and-Engram-paths.patch"
   "0011-opt-dspark-cache-converted-draft-weights.patch"
   "0012-opt-moe-reuse-transfers-and-bound-host-retention.patch"
+  "0013-opt-prefill-share-inputs-and-pack-Engram-transfers.patch"
+  "0014-opt-moe-overlap-reads-and-restore-expert-cache-slots.patch"
+  "0015-opt-dspark-overlap-loading-and-speed-up-sampling.patch"
+  "0016-opt-decode-reuse-history-and-tune-draft-length.patch"
 )
 
 usage() {

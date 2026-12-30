@@ -1,0 +1,684 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Wed, 30 Dec 2026 14:06:46 +0900
+Subject: [PATCH 16/16] opt(decode): reuse history and tune draft length
+
+---
+ include/strata/spec/draft_policy.hpp         |   6 +-
+ src/spec/draft_policy.cpp                    |  12 ++-
+ tools/v41/engine/ds41_conv_reuse.hpp         |  11 +-
+ tools/v41/engine/ds41_generate.cpp           | 156 ++++++++++++++++++---------
+ tools/v41/engine/ds41_window_policy.hpp      |  61 +++++++++++
+ tools/v41/engine/test_ds41_window_policy.cpp | 110 +++++++++++++++++++
+ 6 files changed, 297 insertions(+), 59 deletions(-)
+
+diff --git a/include/strata/spec/draft_policy.hpp b/include/strata/spec/draft_policy.hpp
+index 94af90f46..3219e0ea8 100644
+--- a/include/strata/spec/draft_policy.hpp
++++ b/include/strata/spec/draft_policy.hpp
+@@ -25,6 +25,7 @@ namespace strata::spec {
+ class DraftPolicy {
+ public:
+     static constexpr int kMaxT = 8;
++    static constexpr int kCopyT = 1 + 2 * (kMaxT - 1);
+     static constexpr int kBuckets = 4;
+     static constexpr int kCtxBuckets = 3;   // STRATA_SPEC_COST: row costs per context length (< 6K, < 24K, longer)
+ 
+@@ -36,6 +37,7 @@ public:
+     };
+     /// `t_mtp`: the MTP's window; `lookup_k`: the lookup proposal's length (0 = none); `match`: its match length.
+     Pick choose(int t_mtp, int lookup_k, int match) const;
++    bool shared_cost() const { return row_bucket_ == bk_; }
+     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
+     void observe(bool lookup, int t, int accepted, int match, double round_ms);
+     /// Gated proposals, inside one generation: a round's committed outcome only, never its time. `t` is the
+@@ -69,13 +71,15 @@ public:
+     /// STRATA_SPEC_COST: the context position of the next round; selects the row-cost table of its length (a row of attention costs
+     /// more at 16K than at 1K).  A bucket with no measurement yet starts from the nearest one that has.  A no-op without set_robust(true).
+     void set_context(long long pos);
++    bool long_context() const { return bk_ == kCtxBuckets - 1; }
++    static bool long_match(int match) { return bucket(match) == kBuckets - 1; }
+     /// The measured round cost of every window size seen: "T1:39.8(n=120) T2:..." for the log / the next process's table.
+     std::string cost_table_text() const;
+     /// STRATA_SPEC_COST: a round time far above what is known for that width (the first use of a width captures its graph; a stalled
+     /// round) counts as a tenth of a sample, so one capture cannot price a width out of use.  Off: the cost EMA as it always was.
+     void set_robust(bool on) { robust_ = on; }
+ 
+-    // DS4.1 fast serve only. Price alternatives at the same recent load.
++    // DS4.1 serve. Price alternatives at the same recent load.
+     // cost_ms() remains the per-width estimate used to bound observations.
+     void begin_window(bool shared_cost, bool refeed, bool first);
+     double window_ms(int t) const;
+diff --git a/src/spec/draft_policy.cpp b/src/spec/draft_policy.cpp
+index 078cbf561..c47c76c88 100644
+--- a/src/spec/draft_policy.cpp
++++ b/src/spec/draft_policy.cpp
+@@ -114,7 +114,7 @@ void DraftPolicy::observe_rows(int rows, double ms) {
+ double DraftPolicy::window_ms(int t) const {
+     if (row_bucket_ != bk_) return cost_ms(t);
+     const auto & fit = row_cost_[bk_];
+-    const int rows = std::clamp(t, 1, max_t_) + int(refeed_);
++    const int rows = (t == kCopyT ? t : std::clamp(t, 1, max_t_)) + int(refeed_);
+     return fit.ms + (rows - fit.rows) * fit.slope();
+ }
+ 
+@@ -177,7 +177,7 @@ std::string DraftPolicy::cost_table_text() const {
+             }
+     }
+     if (row_bucket_ == bk_) {
+-        std::snprintf(b, sizeof b, " | fast row cost %.3f ms/row", row_cost_[bk_].slope());
++        std::snprintf(b, sizeof b, " | shared row cost %.3f ms/row", row_cost_[bk_].slope());
+         out += b;
+     }
+     return out;
+@@ -222,8 +222,12 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const
+ }
+ 
+ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+-    t = std::clamp(t, 1, kMaxT);
+-    if (round_ms > 0) {
++    const bool extended = lookup && row_bucket_ == bk_ && t == kCopyT;
++    if (!extended) t = std::clamp(t, 1, kMaxT);
++    if (extended && round_ms > 0) {
++        // Count the actual draft length without attributing its cost to T8.
++        observe_rows(t + int(refeed_), std::min(round_ms, 2.0 * window_ms(t)));
++    } else if (round_ms > 0) {
+         round_ms = clamp_sample(t, round_ms);
+         if (row_bucket_ == bk_) observe_rows(t + int(refeed_), round_ms);
+         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
+diff --git a/tools/v41/engine/ds41_conv_reuse.hpp b/tools/v41/engine/ds41_conv_reuse.hpp
+index 9deb11051..ecb7f4f69 100644
+--- a/tools/v41/engine/ds41_conv_reuse.hpp
++++ b/tools/v41/engine/ds41_conv_reuse.hpp
+@@ -369,7 +369,16 @@ public:
+     int64_t save(Ds41Dense & d, const int * t, const uint64_t * id, size_t idn, int64_t n, const float * lg, size_t nl, std::string & err) {
+         return DS41_STORE_CALL(save(d, t, id, idn, n, lg, nl, err));
+     }
+-    ConvMatch best_prefix(const int * t, const uint64_t * id, size_t idn, int64_t n) { return DS41_STORE_CALL(best_prefix(t, id, idn, n)); }
++    ConvMatch best_prefix(const int * t, const uint64_t * id, size_t idn, int64_t n) {
++        ConvMatch m = DS41_STORE_CALL(best_prefix(t, id, idn, n));
++        // Do not propagate a ring written beyond this prompt into a new
++        // snapshot. Two successive partial rewinds must not compound.
++        if (m.next_boundary > n) {
++            m.next_boundary = -1;
++            m.next_boundary_idx = -1;
++        }
++        return m;
++    }
+     bool restore(Ds41Dense & d, const ConvMatch & m, int64_t from, ConvRestore & out, std::string & err) {
+         return DS41_STORE_CALL(restore(d, m, from, out, err));
+     }
+diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
+index 38e7a4271..ae8ebedac 100644
+--- a/tools/v41/engine/ds41_generate.cpp
++++ b/tools/v41/engine/ds41_generate.cpp
+@@ -91,6 +91,7 @@
+ #include <sstream>
+ #include <string>
+ #include <thread>
++#include <tuple>
+ #include <vector>
+ 
+ using namespace strata;
+@@ -2522,9 +2523,13 @@ int main(int argc, char ** argv) {
+         int64_t lent_n = 0;              // ... and the tail slots that took (0: no lend out)
+         // STRATA_SERVE_DSPARK leaves the live state DIRTY when its last verify pass rejected drafts: the ratio-2
+         // compressor state ring then holds the rejected positions' states, so a request that continues the live
+-        // history at an odd position (its group's first half is the last accepted token) must re-feed that token -
+-        // the same rule as the in-request refeed (`dirty && (P + 1) & 1`).
++        // history at an odd position (its group's first half is the last accepted token) must re-feed that token.
++        // The intra-request shortcut cannot be used after a request or slot switch.
+         bool live_dirty = false;
++        size_t live_verify_end = 0;  // exclusive, includes speculative rows in the raw ring
++        // Only consulted in the single-seat path, for generated rows
++        // beyond the snapshot. A tuning change keeps the old priority.
++        auto live_route = std::make_tuple(-1.0f, -1.0f, -1.0f, -1, -1);
+         // ---- the conversation pool (--conversation-cache-mib, default 8192 MiB; 0 = the single park above): N agents
+         // that take turns on one engine (each conversation differs only by its tokens - there is no session id)
+         // re-read their whole prompt at every switch with one park, and a park needed the NEXT request's prompt +
+@@ -2842,6 +2847,7 @@ int main(int argc, char ** argv) {
+             std::vector<float> snap_logits, snap_seed;
+             int snap_seed_n = 0;
+             bool live_dirty = false;
++            size_t live_verify_end = 0;
+             double used = 0;
+         };
+         struct RouteCls {
+@@ -2899,6 +2905,7 @@ int main(int argc, char ** argv) {
+             std::swap(snap_seed, c.snap_seed);
+             std::swap(snap_seed_n, c.snap_seed_n);
+             std::swap(live_dirty, c.live_dirty);
++            std::swap(live_verify_end, c.live_verify_end);
+             std::swap(live_prefix_identity, c.persistent_identity);
+             std::swap(live_prefix_pending, c.prefix_pending);
+         };
+@@ -3313,6 +3320,7 @@ int main(int argc, char ** argv) {
+                     snap_logits = img.logits;
+                     snap_seed_n = 0;
+                     live_dirty = false;
++                    live_verify_end = 0;
+                     previous_vision = !img.ident.empty();
+ #if defined(DS41_HAVE_DSPARK)
+                     dsp_next = -1;
+@@ -3677,7 +3685,7 @@ int main(int argc, char ** argv) {
+                             snap_len = disk_replay ? -1 : (int) state.pos;
+                             snap_logits = std::move(state.logits);
+                             snap_seed = std::move(state.seed); snap_seed_n = state.seed_rows;
+-                            live_dirty = false; live_prefix_identity.swap(restored_identity);
++                            live_dirty = false; live_verify_end = 0; live_prefix_identity.swap(restored_identity);
+                             restore_needs_replay = disk_replay;
+ #if defined(DS41_HAVE_DSPARK)
+                             dsp_next = -1;
+@@ -3708,6 +3716,26 @@ int main(int argc, char ** argv) {
+                 const int restored = conv_cache.try_restore(pipe, ids, hist, snap_len, snap_logits, err);
+                 if (restored > 0) lcp = (size_t) restored;
+             }
++            // A gap can only reuse the window if both the rejected
++            // draft rows and the even-position rewind fit RAW - SWA.
++            // No wrap is possible before the first full window.
++            const size_t resume_at = lcp & ~(size_t) 1;
++            const size_t ring_end = std::max(hist.size(), live_verify_end);
++            // An old write beyond this prompt would also be captured in
++            // its next snapshot. A second partial restore could then
++            // rewind a further 16 positions. Use an earlier boundary
++            // unless the new prompt catches up, or no slot has wrapped.
++            const size_t first_wrap = (size_t) G.n_swa + strata::v41::kConvPartialMax;
++            const bool clean_end = ring_end <= std::max(ids.size(), first_wrap);
++            const bool gap_safe = clean_end && ring_end <= std::max(resume_at, (size_t) G.n_swa) + strata::v41::kConvPartialMax;
++            const bool gap_live = rewind_gap > 0 && gap_safe && resume_at > 0 && lcp < hist.size() &&
++                                  lcp < ids.size() && hist.size() - lcp <= (size_t) rewind_gap;
++            // An interrupted reply can already hold most of the next
++            // prompt. When its generated prefix extends the snapshot,
++            // compare the safe live position against the pool as well.
++            const auto request_route = std::make_tuple(req_rb, req_rbf, req_rbr, cur_rprot, cur_rpool);
++            const bool extend_snap = !NS && gap_live && snap_len > 0 && resume_at > (size_t) snap_len &&
++                                     live_route == request_route;
+             bool unparked = false;
+             int reuse_override = -1;   // a partial unpark: resume at the longest common prefix (see below)
+             size_t lp_show = 0;        // how far this request actually continues the PARKED conversation (logged)
+@@ -3715,8 +3743,9 @@ int main(int argc, char ** argv) {
+             if (pool_on) {
+                 // what the live state offers (the rules below): its history continued, or its snapshot restored
+                 int live = 0;
+-                if (!hist.empty() && lcp == hist.size() && lcp < ids.size()) live = (int) lcp;
+-                else if (cont_last) live = (int) lcp - 1;
++                if (clean_end && !hist.empty() && lcp == hist.size() && lcp < ids.size()) live = (int) lcp;
++                else if (clean_end && cont_last) live = (int) lcp - 1;
++                else if (extend_snap) live = (int) resume_at;
+                 else if (snap_len > 0 && lcp >= (size_t) snap_len && (size_t) snap_len <= ids.size()) live = snap_len;
+                 ConvMatch m;
+                 int64_t pr = 0;
+@@ -3791,7 +3820,9 @@ int main(int argc, char ** argv) {
+                 // old path resumed at any lp with the side request's rings (tools/v41/engine/check_conv_reuse.py
+                 // park_partial, CPU: 20 back -> KL 2.1 against a fresh prefill, top-1 wrong).
+                 const size_t ps = lp & ~(size_t) 1;
+-                if (park_partial && lp < park_hist.size() && lp >= lp_min && ps > lcp && park_hist.size() - ps <= 16
++                if (park_partial && lp < park_hist.size() && lp >= lp_min && ps > lcp &&
++                    ps < ids.size() && park_hist.size() - ps <= strata::v41::kConvPartialMax &&
++                    park_hist.size() <= std::max(ids.size(), first_wrap)
+                     && dense.unpark() && dense.restore()) {
+                     std::fprintf(stderr, "serve: unparked the %zu-token conversation at %zu (lcp %zu; partial: re-feeds from there)\n",
+                                  park_hist.size(), ps, lp);
+@@ -3819,29 +3850,52 @@ int main(int argc, char ** argv) {
+                     std::fprintf(stderr, "serve: park dropped (request reaches past %lld positions)\n", (long long) park_rows);
+                 }
+             }
++            static const bool turn_save = !(std::getenv("STRATA_SERVE_TURN_SAVE") && std::getenv("STRATA_SERVE_TURN_SAVE")[0] == '0');
++            bool keep_live = false;
+             int reused = 0;
++            // A failed pool restore may have invalidated the live state.
++            const bool can_resume_gap = !unparked && !hist.empty() && gap_live;
++            auto resume_gap = [&]() {
++                // STRATA_SERVE_REWIND_GAP: the live state continues this prompt but overshoots it by a few tokens
++                // (an aborted turn's dropped assistant turn).  Keep the state and re-feed from the common prefix;
++                // round down to an even position so the ratio-2 compressor's group partner is re-fed too.
++                const size_t gap = hist.size() - lcp;
++                const size_t rs = resume_at;
++                keep_live = true;
++                hist.resize(rs);
++                if (live_id.size() > rs) live_id.resize(rs);
++                snap_len = -1;   // the end state belonged to the dropped turn
++                reused = (int) rs;
++                std::fprintf(stderr, "serve: rewound the live state to %zu (gap %zu <= %d, STRATA_SERVE_REWIND_GAP)\n",
++                             rs, gap, rewind_gap);
++            };
+             bool regen = false;   // the snapshot's own prompt again: nothing new to feed
+             if (reuse_override >= 0) { reused = reuse_override; regen = pool_regen; }   // a partial unpark / a pool record
+-            else if (!unparked && !hist.empty() && lcp == hist.size() && lcp < ids.size()) {
++            else if (!unparked && clean_end && !hist.empty() && lcp == hist.size() && lcp < ids.size()) {
+                 // STRATA_SERVE_TURN_SAVE (default on): the turn boundary this request moves past goes to the pool as
+                 // it would on a switch.  The live snapshot is the only state a resume below the last boundary could
+                 // come from (the window ring and the ratio-2 state rewind at most kConvPartialMax), so a client that
+                 // later edits the history (opencode's tool-output pruning) found no boundary <= the common prefix and
+                 // re-read the whole prompt: "reuse lcp=10484 ... snap=-1 -> reused=0".  Records continue each other,
+                 // so this is incremental: the new chunks and one boundary's regions (the fence below orders it)
+-                static const bool turn_save = !(std::getenv("STRATA_SERVE_TURN_SAVE") && std::getenv("STRATA_SERVE_TURN_SAVE")[0] == '0');
+                 if (turn_save && pool_on) save_live("turn");
+                 reused = (int) lcp;
++                keep_live = true;
+                 if (live_dirty && (reused & 1)) {   // re-feed the last accepted token (its group's ratio-2 state)
+                     --reused;
+                     hist.resize((size_t) reused);
+                     std::fprintf(stderr, "serve: the live state is dirty (DSpark) at an odd position: resuming at %d\n", reused);
+                 }
+             }
+-            else if (!unparked && cont_last) {
++            else if (!unparked && clean_end && !hist.empty() && cont_last) {
++                keep_live = true;
+                 reused = (int) lcp - 1;
+                 hist.resize((size_t) reused);
+             }
++            else if (can_resume_gap && extend_snap) {
++                if (turn_save && pool_on) save_live("turn");
++                resume_gap();
++            }
+             else if (snap_len > 0 && lcp >= (size_t) snap_len && (size_t) snap_len == ids.size() && dense.restore()) {
+                 hist.resize((size_t) snap_len);   // the same prompt again (regenerate): its end state + saved logits
+                 reused = snap_len;
+@@ -3863,20 +3917,8 @@ int main(int argc, char ** argv) {
+                 reused = (int) lcp;
+                 std::fprintf(stderr, "serve: rewound the snapshot one token (%d -> %zu)\n", snap_len, lcp);
+                 snap_len = -1;
+-            } else if (rewind_gap > 0 && !unparked && !hist.empty() && lcp > 0 && lcp < hist.size() &&
+-                       lcp < ids.size() && hist.size() - lcp <= (size_t) rewind_gap) {
+-                // STRATA_SERVE_REWIND_GAP: the live state continues this prompt but overshoots it by a few tokens
+-                // (an aborted turn's dropped assistant turn).  Keep the state and re-feed from the common prefix;
+-                // round down to an even position so the ratio-2 compressor's group partner is re-fed too.
+-                const size_t gap = hist.size() - lcp;
+-                size_t rs = lcp & ~(size_t) 1;
+-                if (rs < 1) rs = lcp;
+-                hist.resize(rs);
+-                if (live_id.size() > rs) live_id.resize(rs);
+-                snap_len = -1;   // the end state belonged to the dropped turn
+-                reused = (int) rs;
+-                std::fprintf(stderr, "serve: rewound the live state to %zu (gap %zu <= %d, STRATA_SERVE_REWIND_GAP)\n",
+-                             rs, gap, rewind_gap);
++            } else if (can_resume_gap) {
++                resume_gap();
+             } else if (pool_on) {
+                 // an unrelated request: the conversation it overwrites goes to the pool
+                 save_live("unrelated");
+@@ -3901,6 +3943,7 @@ int main(int argc, char ** argv) {
+                 snap_len = -1;
+             }
+             live_dirty = false;
++            if (!keep_live) live_verify_end = 0;
+             if (pool_on) {   // a save queued above reads positions this request is about to overwrite
+                 std::string ferr2;
+                 if (!pool.fence(&ferr2)) std::fprintf(stderr, "strata serve: conversation cache: fence: %s\n", ferr2.c_str());
+@@ -4469,6 +4512,7 @@ int main(int argc, char ** argv) {
+                     if (ys < 0) return false;
+                     const int rest = dh - (c0 + B);
+                     const bool can = ys < NS && !bs[(size_t) ys].active && (admit < 0 || ys == admit) && rest > std::max(SB, 16) &&
++                                     (!reused || reused + c0 + B <= G.n_swa || c0 + B >= strata::v41::kConvPartialMax) &&
+                                      (!enc_skip || B >= ER || c0 == 0) &&
+                                      (!restore_needs_replay || (int64_t) c0 + B >= ER);
+                     if (!can) {
+@@ -4512,7 +4556,9 @@ int main(int argc, char ** argv) {
+                 dh == delta && total > reused + 1 && PB > 1) {
+                 for (int i = 1; i < total; ++i)
+                     if (std::find(prefix_toks.begin(), prefix_toks.end(), ids[(size_t) i]) != prefix_toks.end()) {
+-                        if (i > reused && i >= prefix_min && i - reused >= 2 && total - i >= 2) pfx = i;
++                        // An intermediate boundary needs the same full ring reserve.
++                        if (i > reused && i >= prefix_min && i - reused >= 2 && total - i >= 2 &&
++                            (!reused || i <= G.n_swa || i - reused >= strata::v41::kConvPartialMax)) pfx = i;
+                         break;
+                     }
+             }
+@@ -4756,6 +4802,7 @@ int main(int argc, char ** argv) {
+             else if (live_prefix_identity != request_prefix_identity) live_prefix_identity.clear();
+             hist = ids;
+             live_id = rid;
++            if (!NS) live_route = request_route;
+             // the single park: no snapshot for an image prompt (a text request with the same ids would restore its
+             // embeddings); the pool compares identities, so an image prompt is snapshotted like any other
+             if (keep_snap && !unparked) {
+@@ -4877,14 +4924,17 @@ int main(int argc, char ** argv) {
+                 (void) cost_pol_ready;
+                 const int pol_idx = (a.route_bias <= 0.05f && a.route_bias_file <= 0.05f) ? 2 : (a.route_bias < 0.75f ? 1 : 0);
+                 strata::spec::DraftPolicy & cost_pol = cost_pols[(size_t) pol_idx];
+-                // The light preset shares policy slot 1. Only the fast routing
+-                // tuple from serve_ds41.py opts into shared round pricing.
++                // Only use shared estimates on the intended serve presets.
++                // Light also uses slot 1 and custom routing shares these slots.
+                 const bool fast_window = pol_idx == 1 && a.route_bias == 0.5f &&
+                                          a.route_bias_file == 0.3f && a.route_bias_remote == 0.0f;
++                const bool default_greedy = pol_idx == 0 && temp <= 0.0f && a.route_bias == 1.0f &&
++                                            a.route_bias_file == 0.6f && a.route_bias_remote == 0.0f;
+                 static const int lk_max = std::getenv("STRATA_SERVE_LOOKUP") ? std::max(0, std::min(kVerify - 2, std::atoi(std::getenv("STRATA_SERVE_LOOKUP")))) : 0;
+                 static const int lk_g = std::getenv("STRATA_LOOKUP_NGRAM") ? std::max(1, std::atoi(std::getenv("STRATA_LOOKUP_NGRAM"))) : 3;
+                 static const bool lk_agree = !(std::getenv("STRATA_LOOKUP_AGREE") && std::getenv("STRATA_LOOKUP_AGREE")[0] == '0');
+                 int lk_cool = 0, lk_back = 1;
++                strata::ds41::CopyBackoff copy_backoff;
+                 long lk_pass = 0, lk_dr = 0, lk_acc = 0;
+                 int dr[kVerify] = {0};
+                 auto emit = [&](int tok) -> bool {   // false = stop here
+@@ -4923,42 +4973,34 @@ int main(int argc, char ** argv) {
+                         while (kk < k && (pc *= 1.0f / (1.0f + std::exp(-sp_conf[kk]))) >= cum_s) ++kk;
+                         k = kk;
+                     }
+-                    const bool refeed = dirty && ((P + 1) & 1);
++                    // Only an odd successor needs the preceding ratio-2
++                    // projection. Fall back to a trunk replay outside the
++                    // single-slot verifier or without a complete capture.
++                    const bool refeed = dirty && ((P + 1) & 1) &&
++                                        (pipe.enabled() || !dense.restore_verified_even(P));
++                    if (cost_window_on) cost_pol.set_context(P + 1);
++                    const bool long_default = cost_window_on && default_greedy && cost_pol.long_context();
+                     bool is_lk = false;
+                     int lk_k = 0, lk_match = 0;   // the copy the search finds (0 = none); taken or not just below
+                     int lkr[kVerify];
+                     if (lk_max > 0 && lk_cool > 0) --lk_cool;
+                     else if (lk_max > 0) {
+-                        // the sequence is hist + t (t = the token for P+1, not in hist yet); find the latest earlier q with
+-                        // seq[q-G .. q] == seq[n-G .. n] (G+1 tokens, the last being t), then copy seq[q+1 ..]
+-                        const int n = (int) hist.size();
+-                        auto sq = [&](int i) { return i == n ? t : hist[(size_t) i]; };
+                         int cap = std::min(lk_max, kVerify - 1 - (refeed ? 1 : 0));
+                         if (max_new > 0) cap = std::min(cap, max_new - gen);
+                         cap = std::min(cap, ctxv - (P + 3));
+-                        if (cap >= 2 && n > lk_g + 1) {
+-                            for (int q = n - 1; q >= lk_g; --q) {
+-                                if (hist[(size_t) q] != t) continue;
+-                                int m = 1;
+-                                while (m < 64 && q - m >= 0 && hist[(size_t) (q - m)] == sq(n - m)) ++m;
+-                                if (m < lk_g + 1) continue;
+-                                const int L = std::min({cap, m - lk_g + 1, n - q});
+-                                if (L < 2) break;   // the latest match copies too little: not worth a pass
+-                                if (lk_agree && sq(q + 1) != sp_ids[0]) break;
+-                                for (int i = 0; i < L; ++i) lkr[i] = sq(q + 1 + i);
+-                                lk_k = L;
+-                                lk_match = m;
+-                                break;
+-                            }
+-                        }
++                        const auto copy = strata::ds41::find_copy(hist, t, sp_ids[0], lk_g, cap, lk_agree, long_default);
++                        lk_k = copy.count;
++                        lk_match = copy.match;
++                        for (int i = 0; i < lk_k; ++i)
++                            lkr[i] = copy.start + i == (int) hist.size() ? t : hist[copy.start + i];
+                     }
+                     float round_p[kVerify] = {};   // this round's draft confidences as probabilities (STRATA_DSPARK_COST)
+                     if (cost_window_on) {
+-                        cost_pol.set_context(P + 1);
+-                        cost_pol.begin_window(fast_window, refeed, rq_pass == 0);
++                        // After a rejected draft a narrow pass may avoid a replay.
++                        // Updating just that width can price wider windows out of use.
++                        cost_pol.begin_window(fast_window || long_default, refeed, rq_pass == 0);
+                         // DSpark's own width first (its drafts' confidences through the learned acceptance curve), then
+                         // the copy against it: both are capped by the cuts above - the policy only narrows them.
+-                        cost_pol.set_context(P + 1);   // the context band this round's costs are read from and learned into
+                         strata::spec::DraftPolicy::ChainState st;
+                         const int cap_rows = std::min(kVerify, k + 1);
+                         for (int i = 0; i < k; ++i) {
+@@ -4968,11 +5010,16 @@ int main(int argc, char ** argv) {
+                         const int mtp_rows = std::clamp(st.best_rows, 1, cap_rows);
+                         k = mtp_rows - 1;
+                         if (lk_k > 0) {
+-                            const auto w = strata::ds41::choose_window(cost_pol, {mtp_rows, lk_k, lk_match},
+-                                                                       kVerify - 1 - (refeed ? 1 : 0));
++                            const bool same = long_default && cap_rows == 1 + (int) std::size(sp_ids) &&
++                                              lk_k >= cap_rows - 1 && std::equal(std::begin(sp_ids), std::end(sp_ids), lkr);
++                            const auto w = strata::ds41::choose_window(cost_pol,
++                                {mtp_rows, lk_k, lk_match, long_default && rq_pass >= copy_backoff.retry, same},
++                                kVerify - 1 - (refeed ? 1 : 0));
+                             is_lk = w.lookup;
+                             k = w.drafts;
+                         }
++                        if (long_default && !is_lk && !refeed && cost_pol.shared_cost())
++                            k = strata::ds41::finish_window(k, cap_rows - 1);
+                     } else if (lk_k > 0) {
+                         is_lk = true;
+                         k = lk_k;
+@@ -4988,6 +5035,7 @@ int main(int argc, char ** argv) {
+ #endif
+                     const double tq0 = now_ms();
+                     if (!pass_v(vt.data(), (int) vt.size(), p0, kVerifyPass)) { finish = "error"; break; }
++                    live_verify_end = std::max(live_verify_end, (size_t) p0 + vt.size());
+                     const double tq1 = now_ms();
+ #ifdef STRATA_ENABLE_CUDA
+                     const int64_t setup_us = cost_window_on ? ggml_backend_cuda_graph_setup_us() - setup_before : 0;
+@@ -5059,6 +5107,7 @@ int main(int argc, char ** argv) {
+                     if (bias_refresh > 0 && bias_now && bias_set && rq_pass % bias_refresh == 0) apply_bias();
+                     if (is_lk) {
+                         ++lk_pass; lk_dr += k; lk_acc += acc;
++                        if (long_default) copy_backoff.observe(rq_pass, k, acc);
+                         if (2 * acc < k) { lk_cool = lk_back; lk_back = std::min(64, lk_back * 2); }
+                         else lk_back = 1;
+                     }
+@@ -5075,7 +5124,8 @@ int main(int argc, char ** argv) {
+ #ifdef STRATA_ENABLE_CUDA
+                         // Setup can overlap other work. Only discount the excess over the current prediction.
+                         if (setup_us > 0) {
+-                            const double predicted = cost_pol.cost_ms(k + 1);
++                            const double predicted = k + 1 > strata::spec::DraftPolicy::kMaxT
++                                ? cost_pol.window_ms(k + 1) : cost_pol.cost_ms(k + 1);
+                             if (round_ms > predicted) round_ms = std::max(predicted, round_ms - 0.001 * setup_us);
+                         }
+ #endif
+@@ -5098,7 +5148,7 @@ int main(int argc, char ** argv) {
+                     std::fprintf(stderr, "serve: draft window costs (STRATA_DSPARK_COST): %s\n", cost_pol.cost_table_text().c_str());
+                 dsp_next = P + 1;   // the ring holds every position <= P (the last emitted token is not fed)
+                 if (std::strcmp(finish, "error") == 0) dsp_next = -1;
+-                live_dirty = dirty;   // the last pass rejected drafts: the ratio-2 state ring holds rejected positions
++                live_dirty = dirty;   // keep the existing inter-request rewind
+                 sv_pass += rq_pass; sv_acc += rq_acc;
+             }
+ #endif
+diff --git a/tools/v41/engine/ds41_window_policy.hpp b/tools/v41/engine/ds41_window_policy.hpp
+index 204646948..b5161bc4b 100644
+--- a/tools/v41/engine/ds41_window_policy.hpp
++++ b/tools/v41/engine/ds41_window_policy.hpp
+@@ -12,13 +12,67 @@
+ #include "strata/spec/draft_policy.hpp"
+ 
+ #include <algorithm>
++#include <span>
+ 
+ namespace strata::ds41 {
+ 
++struct LookupCopy {
++    int start = 0;
++    int count = 0;
++    int match = 0;
++};
++
++// The current token t follows hist. Ordinarily only the latest matching
++// suffix is considered. In long prompts a nearby short repeat can obscure
++// a nearly verbatim passage. Prefer a strictly longer match in the highest
++// confidence band, keeping recency for ties and the first-draft guard.
++inline LookupCopy find_copy(std::span<const int> hist, int t, int first, int g, int cap, bool agree, bool prefer_long) {
++    const int n = (int) hist.size();
++    LookupCopy best;
++    if (cap < 2 || g < 1 || g >= n - 1) return best;
++    bool latest = true;
++    for (int q = n - 1; q >= g; --q) {
++        if (hist[q] != t) continue;
++        // After the first match q+1 is inside hist. Reject a disagreement
++        // before scanning up to 64 tokens of repeated whitespace or padding.
++        if (!latest && agree && hist[q + 1] != first) continue;
++        int m = 1;
++        while (m < 64 && q >= m && hist[q - m] == hist[n - m]) ++m;
++        if (m <= g) continue;
++        if (!latest && (m <= best.match || !strata::spec::DraftPolicy::long_match(m))) continue;
++        const int count = std::min({cap, m - g + 1, n - q});
++        if (count >= 2 && (!agree || hist[q + 1] == first)) best = {q + 1, count, m};
++        if (!prefer_long || best.match == 64) break;
++        latest = false;
++    }
++    return best;
++}
++
++// Seven accepted drafts followed by one rejection look like an 87.5%
++// continuation rate even if the second half of every long copy is wasted.
++// Keep ordinary lookup available while waiting to try the longer shape again.
++struct CopyBackoff {
++    long retry = 0;
++
++    void observe(long completed, int drafts, int accepted) {
++        using Policy = strata::spec::DraftPolicy;
++        if (drafts + 1 == Policy::kCopyT && accepted < Policy::kMaxT) retry = completed + 4;
++    }
++};
++
++// The final increments of a five-draft chain can cost less than
++// the mean per-row price. Only consider drafts above the confidence
++// cut, on the normal pass with room for the entire proposal.
++inline int finish_window(int drafts, int cap) {
++    return cap == 5 && (drafts == 3 || drafts == 4) ? drafts + 1 : drafts;
++}
++
+ struct WindowInput {
+     int mtp_rows = 1;       ///< DSpark's window as the confidence / depth / cumulative cuts left it (1 = a plain step)
+     int lookup_k = 0;       ///< the lookup copy's length in drafts (0 = no copy proposed)
+     int lookup_match = 0;   ///< how many tokens the copy's n-gram match held
++    bool extended = false;  ///< the caller supports the longer verified copy
++    bool same_drafts = false;  ///< the full DSpark proposal is a prefix of this copy
+ };
+ 
+ struct WindowChoice {
+@@ -35,6 +89,13 @@ inline WindowChoice choose_window(strata::spec::DraftPolicy& pol, const WindowIn
+     const int lookup_k = std::min(in.lookup_k, cap_drafts);
+     if (lookup_k <= 0) return c;
+     const strata::spec::DraftPolicy::Pick p = pol.choose(mtp_rows, lookup_k, in.lookup_match);
++    // On sustained copies, comparing two independent acceptance estimates
++    // misses that the two proposals have exactly the same leading tokens.
++    // Permit just one extra shape. A poor copy still triggers normal backoff.
++    constexpr int full = strata::spec::DraftPolicy::kCopyT - 1;
++    if (in.extended && lookup_k >= full && (p.lookup || in.same_drafts) && pol.shared_cost() &&
++        pol.long_match(in.lookup_match) && pol.lookup_rate(in.lookup_match) >= 0.85)
++        return {true, full};
+     if (p.lookup) {
+         c.lookup = true;
+         c.drafts = std::clamp(p.t - 1, 1, lookup_k);
+diff --git a/tools/v41/engine/test_ds41_window_policy.cpp b/tools/v41/engine/test_ds41_window_policy.cpp
+index 71888690f..19c69bdd1 100644
+--- a/tools/v41/engine/test_ds41_window_policy.cpp
++++ b/tools/v41/engine/test_ds41_window_policy.cpp
+@@ -10,6 +10,7 @@
+ #include "ds41_window_policy.hpp"
+ 
+ #include <cstdio>
++#include <vector>
+ 
+ using strata::ds41::WindowInput;
+ using strata::spec::DraftPolicy;
+@@ -24,6 +25,115 @@ void check(bool ok, const char* what) {
+ 
+ int main() {
+     std::printf("ds41_window_policy_test\n");
++    {
++        using strata::ds41::choose_window;
++        DraftPolicy p(DraftPolicy::kMaxT);
++        const double costs[] = {18, 19, 20, 21, 22, 23, 24, 25};
++        p.set_robust(true);
++        p.seed_costs(costs, 8, 6, 2);
++        p.set_context(32000);
++        p.begin_window(true, false, true);
++        const WindowInput long_run{3, 14, 24, true};
++        check(choose_window(p, long_run, 14).drafts == 14, "a long confident copy can use the full verified pass");
++        using strata::ds41::finish_window;
++        for (int cap = 0; cap <= 5; ++cap) {
++            for (int k = 0; k <= cap; ++k) {
++                const int want = cap != 5 || k < 3 ? k : k == 3 ? 4 : 5;
++                if (finish_window(k, cap) != want) check(false, "respect the full confidence and output cap");
++            }
++        }
++        strata::ds41::CopyBackoff wait;
++        wait.observe(1, 14, 7);
++        auto limited = long_run;
++        bool stayed_short = true;
++        for (int pass = 1; pass <= 4; ++pass) {
++            limited.extended = pass >= wait.retry;
++            const auto pick = choose_window(p, limited, 14);
++            stayed_short &= pick.lookup && pick.drafts == 7;
++            wait.observe(pass + 1, pick.drafts, pick.drafts);
++        }
++        check(stayed_short && wait.retry == 5, "a 7/14 cut pauses only the extension for four passes");
++        wait.observe(6, 14, 8);
++        wait.observe(7, 14, 14);
++        check(wait.retry <= 7, "a useful extension can repeat");
++        wait.observe(8, 14, 0);
++        check(wait.retry > 8, "a failed copy pauses the extension as well as ordinary lookup");
++        check(choose_window(p, {3, 14, 24}, 14).drafts <= 7, "ordinary caller keeps the eight-row table");
++        check(choose_window(p, {3, 14, 23, true}, 14).drafts <= 7, "short matches stay in the cost table");
++        for (int n = 0; n < 14; ++n) {
++            auto r = choose_window(p, long_run, n);
++            if (r.drafts > std::min(7, n)) check(false, "violated output or context limit");
++        }
++        const double old = p.cost_ms(8), q = p.lookup_rate(24);
++        p.observe(true, 15, 10, 24, 39);
++        check(p.cost_ms(8) == old && p.lookup_rate(24) < q, "partial copy updates its rate without changing T8");
++        p.begin_window(true, true, false);
++        check(p.window_ms(15) > p.window_ms(8), "predict extra work including a replay");
++        p.begin_window(false, false, true);
++        check(choose_window(p, long_run, 14).drafts <= 7, "no extension without a row estimate");
++    }
++    {
++        using strata::ds41::choose_window;
++        DraftPolicy p(DraftPolicy::kMaxT);
++        const double costs[] = {10, 15, 20, 25, 30, 35, 40, 45};
++        p.set_robust(true);
++        p.seed_costs(costs, 8, 6, 2);
++        p.set_context(32000);
++        p.observe(false, 6, 5, 0, 35);
++        p.begin_window(true, false, true);
++        const WindowInput copy{6, 14, 40, true, true};
++        check(!choose_window(p, {6, 14, 40, true}, 14).lookup, "independent proposals can favour DSpark");
++        check(choose_window(p, copy, 14).drafts == 14, "long agreeing copy can extend the same drafts");
++        for (int i = 0; i < 4; ++i) p.observe(true, 15, 0, 40, 40);
++        check(choose_window(p, copy, 14).drafts <= 7, "failed copies stop the extension");
++    }
++    {
++        using strata::ds41::find_copy;
++        std::vector<int> repeated(524288, 5);
++        check(!find_copy(repeated, 5, 0, 3, 14, true, true).count, "repeated history cannot bypass agreement");
++        const auto full = find_copy(repeated, 5, 5, 3, 14, true, true);
++        check(full.start == 524287 && full.count == 2 && full.match == 64, "prefer the latest usable tie");
++    }
++    {
++        using strata::ds41::find_copy;
++        std::vector<int> h;
++        for (int i = 1; i <= 32; ++i) h.push_back(i);
++        h.insert(h.end(), {21, 22, 23, 24, 25, 999});
++        for (int i = 1; i < 24; ++i) h.push_back(i);
++        auto a = find_copy(h, 24, 25, 3, 7, true, false);
++        auto b = find_copy(h, 24, 25, 3, 7, true, true);
++        check(a.start == 36 && a.count == 2 && a.match == 4, "normal search keeps the latest short match");
++        check(b.start == 24 && b.count == 7 && b.match == 24, "long search prefers an earlier full match");
++        check(!find_copy(h, 24, 7, 3, 7, true, true).count, "first draft agreement still required");
++        check(!find_copy(h, 24, 25, 3, 1, true, true).count, "one token left cannot use a copy");
++        check(!find_copy(h, 24, 25, 24, 7, true, true).count, "respect the configured minimum match");
++        h[36] = 777;
++        check(!find_copy(h, 24, 25, 3, 7, true, false).count, "latest disagreement stops the normal search");
++        check(find_copy(h, 24, 25, 3, 7, true, true).start == 24, "an older agreeing full match remains usable");
++        h[24] = 777;
++        check(!find_copy(h, 24, 25, 3, 7, true, true).count, "neither match agrees");
++        check(find_copy(h, 24, 25, 3, 7, false, true).start == 24, "agreement may be disabled");
++    }
++    {
++        DraftPolicy p(DraftPolicy::kMaxT);
++        p.set_robust(true);
++        const double costs[] = {18, 21.5, 25.5, 30, 34.5, 39, 44, 49};
++        p.seed_costs(costs, 8, 6, 2);
++        p.set_context(23999);
++        check(!p.long_context(), "middle context uses the original prices");
++        p.set_context(24000);
++        check(p.long_context(), "long context starts at the last cost bucket");
++        for (int i = 0; i < 10; ++i) {
++            p.begin_window(true, false, i == 0);
++            p.observe(false, 3, 2, 0, 20);
++        }
++        p.begin_window(true, false, false);
++        DraftPolicy::ChainState st;
++        for (int i = 0; i < 5; ++i) p.keep_draft(st, i, 1.0f, 6);
++        check(st.best_rows == 6, "fast narrow rounds cannot lock out a certain wider chain");
++        p.begin_window(false, false, true);
++        check(p.window_ms(6) == p.cost_ms(6), "the next ordinary request uses per-width prices");
++    }
+     {
+         DraftPolicy p(DraftPolicy::kMaxT);
+         p.set_robust(true);
+-- 
+2.53.0
+

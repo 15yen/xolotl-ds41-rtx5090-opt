@@ -37,7 +37,7 @@ llama_tree() (
 )
 tree=$(llama_tree)
 case "$tree" in
-  6f282af68c1ffdcb1ae0a530c1347e86a1d4866b) override=ON ;;
+  28741e8d20826574cdeac450cea6149e9d28279c) override=ON ;;
   d4f6424453e75c49e092fabe50e7c0c2bf9a9b39) override=OFF ;; # Original upstream patch set
   *) echo "Error: unexpected llama.cpp source tree $tree. Check both patches." >&2; exit 1 ;;
 esac

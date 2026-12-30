@@ -1,0 +1,626 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Wed, 30 Dec 2026 14:06:46 +0900
+Subject: [PATCH 15/16] opt(dspark): overlap loading and speed up sampling
+
+---
+ tools/v41/engine/ds41_dspark.cpp   | 167 +++++++++++++++++++++++++++----------
+ tools/v41/engine/ds41_dspark.hpp   |   3 +
+ tools/v41/engine/ds41_generate.cpp |  97 ++++++++++++++++-----
+ tools/v41/engine/ds41_sampling.hpp |  82 ++++++++++++++++--
+ 4 files changed, 271 insertions(+), 78 deletions(-)
+
+diff --git a/tools/v41/engine/ds41_dspark.cpp b/tools/v41/engine/ds41_dspark.cpp
+index 7b1fdd616..b2a0c8e1a 100644
+--- a/tools/v41/engine/ds41_dspark.cpp
++++ b/tools/v41/engine/ds41_dspark.cpp
+@@ -25,6 +25,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <functional>
++#include <future>
+ #include <fstream>
+ #include <map>
+ #include <random>
+@@ -64,7 +65,10 @@ struct Ds41DSpark::Impl {
+     ggml_tensor * i_gum = nullptr, * i_invt = nullptr;
+     float samp_t = 0.0f;
+     std::mt19937_64 srng;
+-    std::vector<float> gpool;          // host Gumbel pool; each draft step uploads a window at a random offset
++    static constexpr size_t pool_size = size_t(16) << 20;
++    ggml_backend_buffer_t gum_buf = nullptr;
++    std::vector<float> gum_local;
++    float * gpool = nullptr;          // host pool, DMA directly from a random window when pinned
+     std::vector<int> filled;           // ring slot -> position held (-1 empty)
+     // graphs (one per (k, draft?) shape), with optional per-shape gallocr + pinned host I/O buffer
+     ggml_gallocr_t ga = nullptr;
+@@ -116,6 +120,7 @@ struct Ds41DSpark::Impl {
+             ggml_free(kv.second.c);
+         }
+         if (ga) ggml_gallocr_free(ga);
++        if (gum_buf) ggml_backend_buffer_free(gum_buf);
+         if (pin_buf) ggml_backend_buffer_free(pin_buf);
+         if (sbuf) ggml_backend_buffer_free(sbuf);
+         if (sctx) ggml_free(sctx);
+@@ -153,22 +158,56 @@ void Ds41DSpark::stash_before_eviction() {
+         std::fprintf(stderr, "serve: DSpark reload copy allocation unavailable\n");
+     }
+ }
++// Use private copies of the exact distribution and engine at each slice
++// boundary. Advancing the original has no dependency on the logarithms.
++static void fill_gumbel(float * dst, size_t count, uint64_t seed, size_t threads) {
++    std::mt19937_64 g(0x5eed5eedull ^ seed);
++    std::uniform_real_distribution<double> u(std::nextafter(0.0, 1.0), 1.0);
++    std::vector<std::future<void>> workers;
++    for (size_t i = 0; i < threads; ++i) {
++        const size_t start = count * i / threads, end = count * (i + 1) / threads;
++        auto fill = [=]() mutable {
++            for (size_t j = start; j < end; ++j) dst[j] = (float) -std::log(-std::log(u(g)));
++        };
++        if (i + 1 == threads) { fill(); break; }
++        workers.push_back(std::async(std::launch::async | std::launch::deferred, fill));
++        for (size_t j = start; j < end; ++j) (void) u(g);
++    }
++    for (auto & worker : workers) worker.get();
++}
++
+ void Ds41DSpark::set_sampling(float temp, uint64_t seed) {
+     Impl & im = *p_;
+     im.samp_t = temp > 0.0f ? temp : 0.0f;
+     if (im.samp_t <= 0.0f) return;
+     im.srng.seed(seed ^ 0x9e3779b97f4a7c15ull);
+-    if (im.gpool.empty()) {   // 16M Gumbel(0, 1) values, made once (~0.3 s); windows at random offsets per draft step
+-        im.gpool.resize((size_t) 16 << 20);
+-        std::mt19937_64 g(0x5eed5eedull ^ seed);
+-        std::uniform_real_distribution<double> u(std::nextafter(0.0, 1.0), 1.0);
+-        for (float & x : im.gpool) x = (float) -std::log(-std::log(u(g)));
++    if (!im.gpool) {
++        if (im.pin_buf) {
++            auto buft = ggml_backend_buffer_get_type(im.pin_buf);
++            im.gum_buf = ggml_backend_buft_alloc_buffer(buft, Impl::pool_size * sizeof(float));
++            if (im.gum_buf && ggml_backend_buffer_get_type(im.gum_buf) != buft) {
++                ggml_backend_buffer_free(im.gum_buf);
++                im.gum_buf = nullptr;
++            }
++        }
++        if (im.gum_buf) {
++            im.gpool = (float *) ggml_backend_buffer_get_base(im.gum_buf);
++        } else {
++            im.gum_local.resize(Impl::pool_size);
++            im.gpool = im.gum_local.data();
++        }
++        fill_gumbel(im.gpool, Impl::pool_size, seed, std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+     }
+ }
+ bool Ds41DSpark::draft_q(int i, std::vector<float> & q) const {
++    const auto row = draft_q_view(i, q);
++    if (row.empty()) return false;
++    if (row.data() != q.data()) q.assign(row.begin(), row.end());
++    return true;
++}
++std::span<const float> Ds41DSpark::draft_q_view(int i, std::vector<float> & q) const {
+     const Impl & im = *p_;
+-    if (!im.last_draft || i < 0 || i >= (int) im.last_draft->q.size()) return false;
+-    q.resize((size_t) im.V);
++    if (!im.last_draft || i < 0 || i >= (int) im.last_draft->q.size()) return {};
+     if (im.h_q && i < 32) {
+         const uint32_t bit = 1u << (unsigned) i;
+         if (!(im.q_ready_mask & bit)) {
+@@ -177,11 +216,11 @@ bool Ds41DSpark::draft_q(int i, std::vector<float> & q) const {
+             ggml_backend_synchronize(im.be);
+             im.q_ready_mask |= bit;
+         }
+-        std::memcpy(q.data(), im.h_q + (size_t) i * (size_t) im.V, (size_t) im.V * 4);
+-        return true;
++        return { im.h_q + (size_t) i * (size_t) im.V, (size_t) im.V };
+     }
++    q.resize((size_t) im.V);
+     ggml_backend_tensor_get(im.last_draft->q[(size_t) i], q.data(), 0, q.size() * 4);
+-    return true;
++    return q;
+ }
+ int64_t Ds41DSpark::vocab() const { return p_->V; }
+ Ds41DSpark::~Ds41DSpark() = default;
+@@ -199,6 +238,8 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+         const TensorInfo * second;
+         std::string name;
+         bool force_f32 = false;
++        ggml_tensor * target = nullptr;
++        const int32_t * selected = nullptr;
+     };
+     std::vector<Source> src;
+     if (ds41_is_dflash_dspark(side->meta())) {
+@@ -307,7 +348,13 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+         if (ty != (ggml_type) s.second->type && ne[0] % ggml_blck_size(ty)) { e = s.second->name + ": row not a multiple of the block"; return false; }
+         ggml_tensor * t = ggml_new_tensor(wctx, ty, (int) s.second->shape.size(), ne);
+         ggml_set_name(t, s.name.c_str());
+-        w[s.name] = t;
++        w[s.name] = s.target = t;
++        // The immutable ID list outlives both the conversion and cache workers.
++        if (sliced(s.name) == 1 && (ggml_type) s.second->type == GGML_TYPE_MXFP4 &&
++            t->type == GGML_TYPE_Q2_K && s.second->shape.size() == 3 && t->ne[1] > 0) {
++            const auto & k = keep[(size_t) blk_of(s.name)];
++            if ((size_t) t->ne[2] == k.size()) s.selected = k.data();
++        }
+     }
+     wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, ggml_backend_get_default_buffer_type(be));
+     if (!wbuf) { e = "cannot allocate the DSpark weights on the backend"; return false; }
+@@ -328,7 +375,7 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+     bool restored = false;
+     if (use_stash && stash.key == skey && stash.bytes.size() == wsize) {
+         for (auto & s : src) {
+-            ggml_tensor * t = w[s.name];
++            ggml_tensor * t = s.target;
+             const size_t off = (size_t) ((const uint8_t *) t->data - wbase);
+             ggml_backend_tensor_set(t, stash.bytes.data() + off, 0, ggml_nbytes(t));
+             wbytes += ggml_nbytes(t);
+@@ -353,25 +400,55 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+         }
+         std::atomic<size_t> next { 0 };
+         std::atomic<uint64_t> sink { 0 };
+-        std::vector<std::thread> th;
++        std::vector<std::future<void>> th;
+         for (int i = 0; i < 16; ++i)
+-            th.emplace_back([&]() {
++            th.emplace_back(std::async(std::launch::async | std::launch::deferred, [&]() {
+                 uint64_t acc = 0;
+                 for (size_t k; (k = next.fetch_add(1)) < spans.size();)
+                     for (size_t o = 0; o < spans[k].second; o += 4096) acc += spans[k].first[o];
+                 sink.fetch_add(acc);
+-            });
+-        for (auto & x : th) x.join();
++            }));
++        for (auto & x : th) x.get();
+     }
+-    for (auto & s : (restored ? decltype(src) {} : src)) {
++#ifdef DS41_DRAFT_REQUANT_CACHE
++    // Each of the nine KEEP matrices has an independent content key. Hash
++    // their original selected rows in parallel with reading earlier entries.
++    // Launch only after validation, and leave all mutable GGML state, disk
++    // cache updates and uploads on the original thread, in source order.
++    using Entry = ds41_draft_cache::Entry;
++    std::map<const Source *, std::future<std::unique_ptr<Entry>>> keys;
++    const char * cache_path = std::getenv("STRATA_DSPARK_REQUANT_CACHE");
++    if (!restored && cache_path && *cache_path) {
++        for (const auto & s : src) {
++            if (!s.selected) continue;
++            size_t sh = 0;
++            s.first->find(s.second->name, &sh);
++            if (!s.first->in_bounds(*s.second, sh)) continue;
++            const void * data = s.first->shard(sh).tensor_data(*s.second);
++            const auto * ids = s.selected;
++            const auto * t = s.target;
++            const size_t n = t->ne[2], h = t->ne[1], width = t->ne[0];
++            const size_t sr = ggml_row_size(GGML_TYPE_MXFP4, width);
++            const size_t dr = ggml_row_size(GGML_TYPE_Q2_K, width);
++            const size_t bytes = h * n * dr;
++            const auto how = keys.size() < 9 ? std::launch::async | std::launch::deferred : std::launch::deferred;
++            keys.emplace(&s, std::async(how, [=] {
++                return std::make_unique<Entry>(data, ids, n, h, width, sr, dr, bytes);
++            }));
++        }
++    }
++#endif
++    // A synchronous upload releases this scratch space for the next tensor.
++    std::vector<uint8_t> out_bytes;
++    if (!restored) for (const auto & s : src) {
+         const GgufModel & m = *s.first;
+         size_t sh = 0;
+         m.find(s.second->name, &sh);
+-        ggml_tensor * t = w[s.name];
++        ggml_tensor * t = s.target;
+         const void * data = m.shard(sh).tensor_data(*s.second);
+-        const int32_t * selected = nullptr;
++        const int32_t * selected = s.selected;
+         std::vector<uint8_t> kept;   // STRATA_DSPARK_KEEP: the kept experts' / gate rows' source bytes, in order
+-        if (const int sl = sliced(s.name)) {
++        if (const int sl = sliced(s.name); sl && !selected) {
+             const ggml_type st = (ggml_type) s.second->type;
+             const int64_t n0 = (int64_t) s.second->shape[0];
+             const size_t unit = sl == 1 ? ggml_row_size(st, n0) * (size_t) s.second->shape[1]   // one expert
+@@ -379,16 +456,9 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+                                         : ggml_type_size(st);                                     // one bias value
+             if (sl == 3 && ggml_blck_size(st) != 1) { e = s.second->name + ": quantized gate bias"; return false; }
+             const auto & k = keep[(size_t) blk_of(s.name)];
+-            // Directly gather the source rows in the existing CPU conversion
+-            // workers. keep owns the immutable IDs until all workers join.
+-            if (sl == 1 && st == GGML_TYPE_MXFP4 && t->type == GGML_TYPE_Q2_K &&
+-                s.second->shape.size() == 3 && t->ne[1] > 0 && (size_t) t->ne[2] == k.size()) {
+-                selected = k.data();
+-            } else {
+-                kept.resize(k.size() * unit);
+-                for (size_t i = 0; i < k.size(); ++i) std::memcpy(kept.data() + i * unit, (const uint8_t *) data + (size_t) k[i] * unit, unit);
+-                data = kept.data();
+-            }
++            kept.resize(k.size() * unit);
++            for (size_t i = 0; i < k.size(); ++i) std::memcpy(kept.data() + i * unit, (const uint8_t *) data + (size_t) k[i] * unit, unit);
++            data = kept.data();
+         }
+         if (t->type == (ggml_type) s.second->type) {
+             ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+@@ -398,13 +468,14 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+             if (!tr->to_float) { e = s.second->name + ": no dequantizer for " + ggml_type_name(st); return false; }
+             const int64_t n0 = t->ne[0], rows = ggml_nrows(t);
+             const size_t srow = ggml_row_size(st, n0), drow = ggml_row_size(t->type, n0);
+-            std::vector<uint8_t> out((size_t) rows * drow);
++            out_bytes.resize((size_t) rows * drow);
++            auto & out = out_bytes;
+ #ifdef DS41_DRAFT_REQUANT_CACHE
+             // Only KEEP + MXFP4 -> Q2_K sets selected. A short or mismatching
+             // cache entry is overwritten in full by the original workers.
+-            ds41_draft_cache::Entry cached(data, selected && m.in_bounds(*s.second, sh) ? selected : nullptr,
+-                (size_t) t->ne[2], (size_t) t->ne[1], (size_t) n0, srow, drow, out.size());
+-            if (cached.read(out.data())) {
++            auto it = keys.find(&s);
++            auto cached = it == keys.end() || !it->second.valid() ? nullptr : it->second.get();
++            if (cached && cached->read(out.data())) {
+                 ggml_backend_tensor_set(t, out.data(), 0, out.size());
+                 wbytes += ggml_nbytes(t);
+                 std::fprintf(stderr, "DSpark conversion cache: read %s %zu\n", s.name.c_str(), out.size());
+@@ -413,9 +484,9 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+ #endif
+             const int nth = std::max(1u, std::thread::hardware_concurrency());
+             const int64_t per = (rows + nth - 1) / nth;
+-            std::vector<std::thread> th;
++            std::vector<std::future<void>> th;
+             for (int i = 0; i < nth; ++i)
+-                th.emplace_back([&, i]() {
++                th.emplace_back(std::async(std::launch::async | std::launch::deferred, [&, i]() {
+                     const int64_t r0 = i * per, r1 = std::min(rows, r0 + per);
+                     std::vector<float> f((size_t) 256 * n0);
+                     for (int64_t r = r0; r < r1; r += 256) {
+@@ -430,10 +501,10 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+                         }
+                         ggml_quantize_chunk(t->type, f.data(), out.data() + (size_t) r * drow, 0, nr, n0, nullptr);
+                     }
+-                });
+-            for (auto & x : th) x.join();
++                }));
++            for (auto & x : th) x.get();
+ #ifdef DS41_DRAFT_REQUANT_CACHE
+-            if (cached.write(out.data()))
++            if (cached && cached->write(out.data()))
+                 std::fprintf(stderr, "DSpark conversion cache: wrote %s %zu\n", s.name.c_str(), out.size());
+ #endif
+             ggml_backend_tensor_set(t, out.data(), 0, out.size());
+@@ -446,7 +517,7 @@ bool Ds41DSpark::Impl::load(std::string & e) {
+         // output head below). Both paths finish before wbuf can be freed.
+         std::vector<std::pair<ggml_tensor *, size_t>> ts;
+         for (auto & s : src) {
+-            ggml_tensor * t = w[s.name];
++            ggml_tensor * t = s.target;
+             ts.emplace_back(t, (size_t) ((const uint8_t *) t->data - wbase));
+         }
+         stash.key.clear();
+@@ -769,10 +840,14 @@ bool Ds41DSpark::step(const float * mh, const int * pos, int k, int bonus, int *
+             ggml_backend_tensor_set_async(im.be, im.i_bonus, im.h_bonus, 0, 4);
+             if (im.samp_t > 0.0f) {
+                 const size_t n = (size_t) (im.V * im.BS);
+-                const size_t off = std::uniform_int_distribution<size_t>(0, im.gpool.size() - n)(im.srng);
+-                std::memcpy(im.h_gum, im.gpool.data() + off, n * 4);
++                const size_t off = std::uniform_int_distribution<size_t>(0, Impl::pool_size - n)(im.srng);
++                const float * window = im.gpool + off;
++                if (!im.gum_buf) {
++                    std::memcpy(im.h_gum, window, n * 4);
++                    window = im.h_gum;
++                }
+                 *im.h_invt = 1.0f / im.samp_t;
+-                ggml_backend_tensor_set_async(im.be, im.i_gum, im.h_gum, 0, n * 4);
++                ggml_backend_tensor_set_async(im.be, im.i_gum, window, 0, n * 4);
+                 ggml_backend_tensor_set_async(im.be, im.i_invt, im.h_invt, 0, 4);
+             }
+         }
+@@ -836,8 +911,8 @@ bool Ds41DSpark::step(const float * mh, const int * pos, int k, int bonus, int *
+         ggml_backend_tensor_set(im.i_bonus, &bo, 0, 4);
+         if (im.samp_t > 0.0f) {
+             const size_t n = (size_t) (im.V * im.BS);
+-            const size_t off = std::uniform_int_distribution<size_t>(0, im.gpool.size() - n)(im.srng);
+-            ggml_backend_tensor_set(im.i_gum, im.gpool.data() + off, 0, n * 4);
++            const size_t off = std::uniform_int_distribution<size_t>(0, Impl::pool_size - n)(im.srng);
++            ggml_backend_tensor_set(im.i_gum, im.gpool + off, 0, n * 4);
+             const float it = 1.0f / im.samp_t;
+             ggml_backend_tensor_set(im.i_invt, &it, 0, 4);
+         }
+diff --git a/tools/v41/engine/ds41_dspark.hpp b/tools/v41/engine/ds41_dspark.hpp
+index a1116d993..c8e7c9f15 100644
+--- a/tools/v41/engine/ds41_dspark.hpp
++++ b/tools/v41/engine/ds41_dspark.hpp
+@@ -19,6 +19,7 @@
+ 
+ #include <cstdint>
+ #include <memory>
++#include <span>
+ #include <string>
+ #include <vector>
+ 
+@@ -57,6 +58,8 @@ public:
+     /// returns that softmax for block row i (valid until the next step) for speculative sampling with a real q.  temp <= 0:
+     /// argmax drafts (default).
+     void set_sampling(float temp, uint64_t seed);
++    /// Borrow a pinned probability row or use scratch. Valid until the next step or scratch reuse.
++    std::span<const float> draft_q_view(int i, std::vector<float> & scratch) const;
+     bool draft_q(int i, std::vector<float> & q) const;
+     int64_t vocab() const;
+     /// Forget the window (a new conversation / a rewind past it).
+diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
+index f5cda3234..38e7a4271 100644
+--- a/tools/v41/engine/ds41_generate.cpp
++++ b/tools/v41/engine/ds41_generate.cpp
+@@ -82,6 +82,7 @@
+ #include <map>
+ #include <fstream>
+ #include <functional>
++#include <future>
+ #include <limits>
+ #include <memory>
+ #include <iostream>
+@@ -933,6 +934,32 @@ int main(int argc, char ** argv) {
+     // it (measured) - the old fixed --vram-margin had to cover prefill and starved decode of slots.  --serve does this
+     // per request: a multi-token prompt closes the cache (release_cache), the decode after it re-seeds (~0.6 s)
+     const bool defer_vram = !mc.cpu_only && (a.prefill_chunk > 1 || a.prompt_batch > 1);
++    // STRATA_DSPARK=<sidecar> (one-shot, greedy): DSpark speculative decoding - the checkpoint's mtp.0-2 draft stack
++    // (ds41_dspark) drafts STRATA_DSPARK_DEPTH (default 4, <= 5) tokens, one dense pass verifies them (pass_v).  The
++    // drafter loads here, before the VRAM expert cache measures the free memory, so the cache sizes around it.
++    // --serve: STRATA_SERVE_DSPARK=<sidecar> (opt-in) - speculative SAMPLING (spec_accept), same output distribution
++    const char * dsp_path = a.serve ? std::getenv("STRATA_SERVE_DSPARK") : std::getenv("STRATA_DSPARK");
++    if (dsp_path && !*dsp_path) dsp_path = nullptr;   // an empty value means off (issue #53)
++    if (a.serve && dsp_path && (!defer_vram || S < 17)) {
++        std::fprintf(stderr, "serve: STRATA_SERVE_DSPARK needs the GPU layer-major prompt path - DSpark off\n");
++        dsp_path = nullptr;
++    }
++#if defined(DS41_HAVE_DSPARK)
++    std::unique_ptr<Ds41DSpark> dsp;
++    auto draft_config = [&] {
++        Ds41DSparkConfig sc;
++        // Layer split: the trunk head (shared output.weight) lives on the last stage; DSpark must run there too.
++        sc.backend = dense.backend();
++        if (pipe.head_offload()) sc.cuda_device = pipe.head->cuda_device;
++        sc.sidecar = dsp_path;
++        sc.main_gguf = a.model;
++        sc.max_append = 16;
++        if (!std::getenv("STRATA_DSPARK_OWN_HEAD")) sc.shared_head = dense.weight("output.weight");   // -0.7 GB
++        sc.shared_embd = dense.embd_data();
++        sc.defer_stash = a.serve;
++        return sc;
++    };
++#endif
+     std::vector<std::pair<int32_t, int32_t>> ranked;
+     if (!mc.cpu_only) {
+         if (!a.rank.empty()) {
+@@ -943,6 +970,40 @@ int main(int argc, char ** argv) {
+                 for (int64_t e = 0; e < TG.n_experts; ++e) ranked.emplace_back((int32_t) l, (int32_t) e);
+         }
+         const double t0 = now_ms();
++#if defined(DS41_HAVE_DSPARK) && defined(STRATA_ENABLE_CUDA)
++        // At startup the local host arena and the sidecar read disjoint
++        // weights. Only the draft loader touches the dense backend until
++        // the join. Keep device selection, the seed budget and all retries
++        // on the original open_cache path for other configurations.
++        std::future<std::unique_ptr<Ds41DSpark>> early;
++        const char * dd = std::getenv("STRATA_DSPARK_DEVICE");
++        const char * ready = std::getenv("STRATA_SERVE_SEED_AT_READY");
++        const char * cache = std::getenv("STRATA_DSPARK_REQUANT_CACHE");
++        if (a.serve && dsp_path && !pipe.enabled() && !pipe.head_offload() &&
++            mc.remote_device < 0 && !(dd && *dd) && !(ready && *ready == '0') &&
++            cache && *cache) {
++            try {
++                const int device = pipe.stages[0].cuda_device;
++                const auto sc = draft_config();
++                early = std::async(std::launch::async, [sc, device, t0] {
++                    std::string error;
++                    std::unique_ptr<Ds41DSpark> loaded;
++                    if (cudaSetDevice(device) != cudaSuccess) return loaded;
++                    loaded = std::make_unique<Ds41DSpark>();
++                    if (!loaded->init(sc, error)) {
++                        std::fprintf(stderr, "DSpark: concurrent load failed (%s), retry at seed\n", error.c_str());
++                        loaded.reset();
++                    } else {
++                        std::fprintf(stderr, "DSpark: %s, %.2f GB of weights on the card (%.1f s) during arena fill\n",
++                                     sc.sidecar.c_str(), loaded->weight_bytes() / 1e9, (now_ms() - t0) / 1000.0);
++                    }
++                    return loaded;
++                });
++            } catch (const std::exception & e) {
++                std::fprintf(stderr, "DSpark: concurrent startup unavailable (%s), load at seed\n", e.what());
++            }
++        }
++#endif
+         for (int st = 0; st < pipe.n_stages(); ++st) {
+             auto sub = filter_ranked_layers(ranked, pipe.layer_lo(st), pipe.layer_hi(st));
+             Ds41MoeTier & stier = pipe.tier(st);
+@@ -951,6 +1012,13 @@ int main(int argc, char ** argv) {
+                 return 1;
+             }
+         }
++#if defined(DS41_HAVE_DSPARK) && defined(STRATA_ENABLE_CUDA)
++        try {
++            if (early.valid()) dsp = early.get();
++        } catch (const std::exception & e) {
++            std::fprintf(stderr, "DSpark: concurrent load failed (%s), retry at seed\n", e.what());
++        }
++#endif
+         long long res = 0, arena = 0;
+         for (int st = 0; st < pipe.n_stages(); ++st) {
+             res += pipe.tier(st).resident();
+@@ -1781,18 +1849,7 @@ int main(int argc, char ** argv) {
+     // then, which moves by a few slots with the idle time before it.  The measured free VRAM minus the margin still caps
+     // it; a seed under the target says so (that seed is not reproducible).
+     std::vector<double> first_seed_gib;   // per stage; -1 = no seed yet
+-    // STRATA_DSPARK=<sidecar> (one-shot, greedy): DSpark speculative decoding - the checkpoint's mtp.0-2 draft stack
+-    // (ds41_dspark) drafts STRATA_DSPARK_DEPTH (default 4, <= 5) tokens, one dense pass verifies them (pass_v).  The
+-    // drafter loads here, before the VRAM expert cache measures the free memory, so the cache sizes around it.
+-    // --serve: STRATA_SERVE_DSPARK=<sidecar> (opt-in) - speculative SAMPLING (spec_accept), same output distribution
+-    const char * dsp_path = a.serve ? std::getenv("STRATA_SERVE_DSPARK") : std::getenv("STRATA_DSPARK");
+-    if (dsp_path && !*dsp_path) dsp_path = nullptr;   // an empty value means off (issue #53)
+-    if (a.serve && dsp_path && (!defer_vram || S < 17)) {
+-        std::fprintf(stderr, "serve: STRATA_SERVE_DSPARK needs the GPU layer-major prompt path - DSpark off\n");
+-        dsp_path = nullptr;
+-    }
+ #if defined(DS41_HAVE_DSPARK)
+-    std::unique_ptr<Ds41DSpark> dsp;
+     // STRATA_DFLY2=<sidecar> (one-shot, greedy, one GPU stage, the head on the trunk's card): the DFly2 block drafter
+     // (ds41_dfly2, AngelSpec dfly2-b6) in DSpark's place - it reads the trunk's own caches (window rings of layers
+     // 28/32/36, layer 20's compressed KV, their indexer picks) and final hidden, so it has no window to seed.
+@@ -1831,15 +1888,7 @@ int main(int argc, char ** argv) {
+                          (now_ms() - ti) / 1000.0);
+         }
+         if (dsp_path && !dsp) {
+-            Ds41DSparkConfig sc;
+-            // Layer split: the trunk head (shared output.weight) lives on the last stage; DSpark must run there too.
+-            sc.backend = dense.backend();
+-            if (pipe.head_offload()) sc.cuda_device = pipe.head->cuda_device;
+-            sc.sidecar = dsp_path;
+-            sc.main_gguf = a.model;
+-            sc.max_append = 16;
+-            if (!std::getenv("STRATA_DSPARK_OWN_HEAD")) sc.shared_head = dense.weight("output.weight");   // -0.7 GB
+-            sc.shared_embd = dense.embd_data();
++            Ds41DSparkConfig sc = draft_config();
+ #ifdef STRATA_ENABLE_CUDA
+             if (pipe.head_offload()) cudaSetDevice(pipe.head->cuda_device);
+             else if (pipe.enabled()) cudaSetDevice(pipe.stages[(size_t) (pipe.n_stages() - 1)].cuda_device);
+@@ -4774,7 +4823,7 @@ int main(int argc, char ** argv) {
+                 bool dirty = false;
+                 std::vector<int> vt;
+                 std::vector<std::pair<int, double>> dist;
+-                std::vector<float> sp_q;   // STRATA_DSPARK_SAMPLE: the drafter's q for the row being accepted
++                std::vector<float> sp_scratch;   // the unpinned fallback for draft probabilities
+                 // STRATA_SERVE_LOOKUP=L (s6, opt-in until measured; mab776/Strata-DS4 M11's design): when the context's
+                 // last G+1 tokens (STRATA_LOOKUP_NGRAM=G, default 3) occurred earlier in this request (prompt + output),
+                 // the tokens that followed them there are the verify pass's drafts instead of DSpark's - an agent's output
+@@ -4949,7 +4998,9 @@ int main(int argc, char ** argv) {
+                     for (; acc < k; ++acc) {
+                         grammar_status = grammar_dist(trial, vlog.data() + (size_t) (r0 + acc) * nv, nv, temp, tk, top_p, min_p, dist);
+                         if (grammar_status <= 0) break;
+-                        if (!is_lk && dsp && dsp->draft_q(acc, sp_q)) {
++                        std::span<const float> sp_q;
++                        if (!is_lk && dsp) sp_q = dsp->draft_q_view(acc, sp_scratch);
++                        if (!sp_q.empty()) {
+                             static const bool ss_on = std::getenv("STRATA_DSPARK_SAMPLE_STATS") != nullptr;
+                             if (ss_on && acc < 5) {
+                                 int qa = 0;
+@@ -4963,7 +5014,7 @@ int main(int argc, char ** argv) {
+                         else if (!spec_accept(dist, dr[acc], rng, tn)) break;
+                         trial.accept(dr[acc]);
+                         // Later verify rows are unreachable once an accepted draft ends the reply.
+-                        if (grammar.active() && is_stop(dr[acc])) { tn = dr[acc]; ++acc; break; }
++                        if (is_stop(dr[acc])) { tn = dr[acc]; ++acc; break; }
+                     }
+                     if (grammar_status <= 0) { finish = grammar_status < 0 ? "nonfinite" : "grammar"; break; }
+                     if (acc == k && tn < 0) tn = grammar_sample(trial, vlog.data() + (size_t) (r0 + k) * nv, nv, temp, tk, top_p, min_p, rng);
+diff --git a/tools/v41/engine/ds41_sampling.hpp b/tools/v41/engine/ds41_sampling.hpp
+index beedb19e0..6b1bac53f 100644
+--- a/tools/v41/engine/ds41_sampling.hpp
++++ b/tools/v41/engine/ds41_sampling.hpp
+@@ -4,16 +4,82 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <random>
++#include <span>
+ #include <utility>
+ #include <vector>
+ #include "strata/program/grammar_row.hpp"
+ 
++#if defined(__AVX512F__)
++#include <immintrin.h>
++#endif
++
++// A strict improvement is required, including within the same SIMD block.
++inline int ds41_argmax(const float * x, int n) {
++    int best = 0, i = 1;
++#if defined(__AVX512F__)
++    for (; i <= n - 16; i += 16) {
++        const auto v = _mm512_loadu_ps(x + i);
++        unsigned mask = _mm512_cmp_ps_mask(v, _mm512_set1_ps(x[best]), _CMP_GT_OQ);
++        while (mask) {
++            const int j = i + __builtin_ctz(mask);
++            if (x[j] > x[best]) best = j;
++            mask &= mask - 1;
++        }
++    }
++#endif
++    for (; i < n; ++i) if (x[i] > x[best]) best = i;
++    return best;
++}
++
++inline std::vector<int> ds41_top_k(const float * x, int n, int k) {
++    const auto higher = [&](int a, int b) { return x[a] > x[b]; };
++#if defined(__AVX512F__) && defined(__GLIBCXX__)
++    if (k > 0 && k <= 1024 && n >= 4096) {
++        std::vector<int> heap(k);
++        for (int i = 0; i < k; ++i) heap[i] = i;
++        std::make_heap(heap.begin(), heap.end(), higher);
++        auto admit = [&](int j) {
++            if (!higher(j, heap[0])) return;
++            // Follow libstdc++ partial_sort's tie order: right child on
++            // equality, then push up only across strictly larger parents.
++            int pos = 0;
++            while (2 * pos + 1 < k) {
++                int child = 2 * pos + 1;
++                if (child + 1 < k && !higher(heap[child+1], heap[child])) ++child;
++                heap[pos] = heap[child];
++                pos = child;
++            }
++            while (pos && higher(heap[(pos-1)/2], j)) {
++                heap[pos] = heap[(pos-1)/2];
++                pos = (pos-1)/2;
++            }
++            heap[pos] = j;
++        };
++        int i = k;
++        for (; i <= n - 16; i += 16) {
++            // The threshold cannot decrease. Recheck surviving indices in
++            // order because an earlier lane can raise the threshold.
++            unsigned mask = _mm512_cmp_ps_mask(_mm512_loadu_ps(x+i), _mm512_set1_ps(x[heap[0]]), _CMP_GT_OQ);
++            while (mask) {
++                admit(i + __builtin_ctz(mask));
++                mask &= mask - 1;
++            }
++        }
++        for (; i < n; ++i) admit(i);
++        std::sort_heap(heap.begin(), heap.end(), higher);
++        return heap;
++    }
++#endif
++    std::vector<int> idx(n);
++    for (int i = 0; i < n; ++i) idx[i] = i;
++    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), higher);
++    return idx;
++}
++
+ inline int sample_p(const float * logits, int n_vocab, float temp, int top_k, float top_p, float min_p, std::mt19937_64 & rng) {
+-    if (temp <= 0.0f) return (int) (std::max_element(logits, logits + n_vocab) - logits);
++    if (temp <= 0.0f) return ds41_argmax(logits, n_vocab);
+     const int K = std::min(n_vocab, top_k > 0 ? top_k : 256);
+-    std::vector<int> idx((size_t) n_vocab);
+-    for (int i = 0; i < n_vocab; ++i) idx[(size_t) i] = i;
+-    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int x, int y) { return logits[x] > logits[y]; });
++    const auto idx = ds41_top_k(logits, n_vocab, K);
+     const double mx = logits[idx[0]];
+     std::vector<double> p((size_t) K);
+     for (int i = 0; i < K; ++i) p[(size_t) i] = std::exp(((double) logits[idx[(size_t) i]] - mx) / temp);
+@@ -37,11 +103,9 @@ inline int sample_p(const float * logits, int n_vocab, float temp, int top_k, fl
+ inline void sample_dist(const float * logits, int n_vocab, float temp, int top_k, float top_p, float min_p,
+                  std::vector<std::pair<int, double>> & out) {
+     out.clear();
+-    if (temp <= 0.0f) { out.push_back({ (int) (std::max_element(logits, logits + n_vocab) - logits), 1.0 }); return; }
++    if (temp <= 0.0f) { out.push_back({ ds41_argmax(logits, n_vocab), 1.0 }); return; }
+     const int K = std::min(n_vocab, top_k > 0 ? top_k : 256);
+-    std::vector<int> idx((size_t) n_vocab);
+-    for (int i = 0; i < n_vocab; ++i) idx[(size_t) i] = i;
+-    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int x, int y) { return logits[x] > logits[y]; });
++    const auto idx = ds41_top_k(logits, n_vocab, K);
+     const double mx = logits[idx[0]];
+     std::vector<double> p((size_t) K);
+     for (int i = 0; i < K; ++i) p[(size_t) i] = std::exp(((double) logits[idx[(size_t) i]] - mx) / temp);
+@@ -118,7 +182,7 @@ inline bool spec_accept(const std::vector<std::pair<int, double>> & dist, int d,
+ // vocabulary).  Leviathan / Chen: accept with min(1, p(d) / q(d)); on rejection sample from norm(max(0, p - q)) over p's
+ // support (q mass outside it never matters: p is 0 there).  Output ~ p exactly; acceptance = 1 - TV(p, q) on average
+ // instead of p(argmax q).
+-inline bool spec_accept_q(const std::vector<std::pair<int, double>> & dist, int d, const std::vector<float> & q,
++inline bool spec_accept_q(const std::vector<std::pair<int, double>> & dist, int d, std::span<const float> q,
+                           std::mt19937_64 & rng, int & out) {
+     double pd = 0;
+     for (const auto & c : dist) if (c.first == d) pd = c.second;
+-- 
+2.53.0
+

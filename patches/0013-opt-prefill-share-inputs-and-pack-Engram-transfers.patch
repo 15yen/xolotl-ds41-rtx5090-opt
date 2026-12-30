@@ -1,0 +1,1045 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Wed, 30 Dec 2026 14:06:46 +0900
+Subject: [PATCH 13/16] opt(prefill): share inputs and pack Engram transfers
+
+---
+ src/kernels/cuda/iq_kernels.cu     | 107 ++++++++++------
+ src/prefill/moe_mmq.cu             |  85 ++++++-------
+ tools/v41/engine/ds41_dense.cpp    | 246 ++++++++++++++++++++++++++++++-------
+ tools/v41/engine/ds41_dense.hpp    |  10 +-
+ tools/v41/engine/ds41_engram.cpp   |  25 ++--
+ tools/v41/engine/ds41_engram.hpp   |   8 +-
+ tools/v41/engine/ds41_generate.cpp |  17 ++-
+ 7 files changed, 359 insertions(+), 139 deletions(-)
+
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index 9dda7c953..eba44b71c 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -1136,7 +1136,7 @@ template<> struct Split<21> {   // IQ3_S
+ };
+ template<> inline constexpr bool kSplit<29> = true;
+ template<> struct Split<29> {   // IQ1_M
+-    struct W { int g[8]; float delta[4]; int sc0, sc1; float dw; };
++    struct W { int g[8]; int sc0, sc1; float dw; };
+     template<bool STAGE_GRID = false>
+     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
+         const block_iq1_m* bq1 = (const block_iq1_m*) vbq + kbx;
+@@ -1149,9 +1149,12 @@ template<> struct Split<29> {   // IQ1_M
+         for (int l0 = 0; l0 < 8; l0 += 2) {
+             const int qhl = bq1->qh[2 * iqs + l0 / 4] >> (4 * ((l0 / 2) % 2));
+             const int grid = grid_lut[packed_byte(qs_packed, l0 / 2) | ((qhl & 0x07) << 8)];
+-            r.g[l0 + 0] = (grid >> 0) & 0x0F0F0F0F;
+-            r.g[l0 + 1] = (grid >> 4) & 0x0F0F0F0F;
+-            r.delta[l0 / 2] = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
++            // Fold the two possible offsets (-7/8, -9/8) into signed bytes.
++            // 8 * nibble + (128 - 7 or 9) <= 241, so no carry crosses a byte.
++            static_assert(IQ1M_DELTA == 0.125f);
++            const uint32_t bias = (qhl & 8) ? 0x77777777u : 0x79797979u;
++            r.g[l0 + 0] = (((uint32_t(grid) << 3) & 0x78787878u) + bias) ^ 0x80808080u;
++            r.g[l0 + 1] = (((uint32_t(grid) >> 1) & 0x78787878u) + bias) ^ 0x80808080u;
+         }
+         const uint16_t* sc = (const uint16_t*) bq1->scales;
+         iq1m_scale_t scale;
+@@ -1164,20 +1167,13 @@ template<> struct Split<29> {   // IQ1_M
+     }
+     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+         int sumi[2] = {0, 0};
+-        float sumf[2] = {0.0f, 0.0f};
+ #pragma unroll
+-        for (int l0 = 0; l0 < 8; l0 += 2) {
+-            const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
+-            const int u1 = get_int_b4(bq8_1[iqs].qs, l0 + 1);
+-            sumi[l0 / 4] = ggml_cuda_dp4a(r.g[l0 + 0], u0, sumi[l0 / 4]);
+-            sumi[l0 / 4] = ggml_cuda_dp4a(r.g[l0 + 1], u1, sumi[l0 / 4]);
+-            int sumy = 0;
+-            sumy = ggml_cuda_dp4a(u0, 0x01010101, sumy);
+-            sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
+-            sumf[l0 / 4] += r.delta[l0 / 2] * sumy;
+-        }
++        for (int j = 0; j < 8; ++j)
++            sumi[j / 4] = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs].qs, j), sumi[j / 4]);
++        // Even for full nibbles, 32 * 113 * 128 * 15 < 2^24. All original
++        // sums are multiples of 1/8, exactly representable before scaling.
+         const float d = r.dw * __low2float(bq8_1[iqs].ds);
+-        return d * ((sumi[0] + sumf[0]) * r.sc0 + (sumi[1] + sumf[1]) * r.sc1);
++        return d * (float(sumi[0] * r.sc0 + sumi[1] * r.sc1) * 0.125f);
+     }
+ };
+ template<> inline constexpr bool kSplit<20> = true;
+@@ -4341,17 +4337,18 @@ bool expdec_down(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cu
+     return true;
+ }
+ 
+-// DS41F decode: each 32-row tile uses the same Q8_1 entries and grid. Keep the
++// DS41F: each output tile uses the same Q8_1 entries and grid. Keep the
+ // activation words in their original order (9 words per block, bank stride 9).
+ // One warp still owns each row and calls the same Split, in the same lane order.
+-template<int TY, bool DOWN, int NC>
++template<int TY, bool DOWN, int NC, int ROWS>
+ __device__ __forceinline__ void ds41_iq_rows(const uint8_t* blob, const block_q8_1* sx, const uint32_t* grid,
+                                               const int32_t* index, int e, const NativeExpertLayout& L,
+                                               float* out, float* up) {
+     constexpr int XB = DOWN ? 72 : 160;
+     constexpr int WIDTH = DOWN ? 5120 : 2304;
++    static_assert(ROWS > 0 && ROWS % 8 == 0 && WIDTH % ROWS == 0);
+     const int lane = threadIdx.x & 31;
+-    const int base = blockIdx.x * 32 + (threadIdx.x >> 5);
++    const int base = blockIdx.x * ROWS + (threadIdx.x >> 5);
+     const bool second = !DOWN && base >= WIDTH;
+     const int r0 = second ? base - WIDTH : base;
+     const size_t rb = DOWN ? L.d_row : L.gu_row;
+@@ -4361,7 +4358,7 @@ __device__ __forceinline__ void ds41_iq_rows(const uint8_t* blob, const block_q8
+ #pragma unroll
+     for (int c = 0; c < NC; ++c) off[c] = c * XB;
+ #pragma unroll 1
+-    for (int i = 0; i < 32; i += 8) {
++    for (int i = 0; i < ROWS; i += 8) {
+         float sum[NC];
+         row_dot_multi<TY, NC, true, true>(w0 + i * rb, sx, off, NC, XB / 8, lane, sum, grid);
+ #pragma unroll
+@@ -4374,24 +4371,31 @@ __device__ __forceinline__ void ds41_iq_rows(const uint8_t* blob, const block_q8
+     }
+ }
+ 
+-template<int TY, bool DOWN>
++template<int TY, bool DOWN, int STRIPES = 1, int TILE = GRP_NC, int ROWS = 32>
+ __global__ void __launch_bounds__(256, 3) ds41_iq_grouped_kernel(
+         const unsigned long long* __restrict__ ptr, const int32_t* __restrict__ start, const int32_t* __restrict__ ng,
+         const int32_t* __restrict__ index, const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+         float* __restrict__ out, float* __restrict__ up) {
+     constexpr int XB = DOWN ? 72 : 160;
++    static_assert(GRP_NC == 4 && TILE >= GRP_NC && TILE <= 32);
++    static_assert((TILE * XB * 9 + IqGridWords<TY, true>::value) * 4 <= 48 * 1024);
+     static_assert(sizeof(block_q8_1) == 9 * sizeof(uint32_t));
+     static_assert(Fmt<TY>::qk == 256 && Fmt<TY>::ipb == 8);
+-    const int g = blockIdx.y;
+-    if (g >= *ng) return;  // launched only with gridDim.y == cap_groups
++    // Prefill may send thousands of tokens to a single expert. Give each
++    // stripe disjoint activation tiles, keeping neighbouring CTAs on its weights.
++    const int g = blockIdx.y / STRIPES;
++    if (g >= *ng) return;
+     STRATA_SHARED_ALIGN16_U32(grid_buf, IqGridWords<TY, true>::value);
+-    STRATA_SHARED_ALIGN16_U32(xbuf, GRP_NC * XB * 9);
++    STRATA_SHARED_ALIGN16_U32(xbuf, TILE * XB * 9);
+     const uint8_t* blob = (const uint8_t*) ptr[g];
+-    const int first = start[g], end = start[g + 1];
++    const int first = start[g] + (blockIdx.y % STRIPES) * TILE, end = start[g + 1];
++    if constexpr (STRIPES > 1) {
++        if (first >= end) return;
++    }
+     const uint32_t* grid = stage_iq_grid<TY, true>(grid_buf, threadIdx.x, 256);
+     const auto* sx = reinterpret_cast<const block_q8_1*>(xbuf);
+-    for (int e = first; e < end; e += GRP_NC) {
+-        const int n = min(GRP_NC, end - e);
++    for (int e = first; e < end; e += TILE * STRIPES) {
++        const int n = min(TILE, end - e);
+         if (e != first) __syncthreads();  // retire the previous tile before replacing xbuf
+         for (int c = 0; c < n; ++c) {
+             const int row = DOWN ? e + c : index[e + c];
+@@ -4400,13 +4404,27 @@ __global__ void __launch_bounds__(256, 3) ds41_iq_grouped_kernel(
+             for (int j = threadIdx.x; j < XB * 9; j += 256) xbuf[c * XB * 9 + j] = src[j];
+         }
+         __syncthreads();
+-        if (n == 1) ds41_iq_rows<TY, DOWN, 1>(blob, sx, grid, index, e, L, out, up);
+-        else if (n == 2) ds41_iq_rows<TY, DOWN, 2>(blob, sx, grid, index, e, L, out, up);
+-        else if (n == 3) ds41_iq_rows<TY, DOWN, 3>(blob, sx, grid, index, e, L, out, up);
+-        else ds41_iq_rows<TY, DOWN, 4>(blob, sx, grid, index, e, L, out, up);
++        if constexpr (TILE > GRP_NC) {
++            if (n == TILE) {
++                ds41_iq_rows<TY, DOWN, TILE, ROWS>(blob, sx, grid, index, e, L, out, up);
++                continue;
++            }
++        }
++        // Decode and the last partial prefill tile. Never read a missing column.
++        for (int j = 0; j < n; j += GRP_NC) {
++            const auto* q = sx + j * XB;
++            if (n - j == 1) ds41_iq_rows<TY, DOWN, 1, ROWS>(blob, q, grid, index, e + j, L, out, up);
++            else if (n - j == 2) ds41_iq_rows<TY, DOWN, 2, ROWS>(blob, q, grid, index, e + j, L, out, up);
++            else if (n - j == 3) ds41_iq_rows<TY, DOWN, 3, ROWS>(blob, q, grid, index, e + j, L, out, up);
++            else ds41_iq_rows<TY, DOWN, 4, ROWS>(blob, q, grid, index, e + j, L, out, up);
++            if constexpr (TILE == GRP_NC) break;
++        }
+     }
+ }
+ 
++constexpr int DS41_PREFILL_ROWS = 256;
++constexpr int DS41_PREFILL_STRIPES = 64;
++
+ bool ds41_iq_device() {
+ #if defined(__HIPCC__)
+     return false;
+@@ -4429,9 +4447,15 @@ bool ds41_iq_device() {
+ template<int TG>
+ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
+-               float* gate, float* up, bool ds41_iq) {
++               float* gate, float* up, bool ds41_iq, bool prefill) {
+     if constexpr (TG == 16 || TG == 17 || TG == 29) {
+-        // Small groups do not amortize the shared activation tile.
++        if (ds41_iq && prefill) {
++            ds41_iq_grouped_kernel<TG, false, DS41_PREFILL_STRIPES, 7, DS41_PREFILL_ROWS>
++                <<<dim3(4608 / DS41_PREFILL_ROWS, grid.y * DS41_PREFILL_STRIPES), 256, 0, s>>>(
++                    grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++            return;
++        }
++        // Small decode groups do not amortize the shared activation tile.
+         if (ds41_iq && grid.y >= 9) {
+             ds41_iq_grouped_kernel<TG, false><<<dim3(4608 / 32, grid.y), 256, 0, s>>>(
+                 grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+@@ -4518,9 +4542,15 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
+ template<int TD>
+ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
+-                 float* out, bool ds41_iq = false) {
++                 float* out, bool ds41_iq = false, bool prefill = false) {
+     if constexpr (TD == 16 || TD == 17 || TD == 29) {
+-        // Small groups do not amortize the shared activation tile.
++        if (ds41_iq && prefill) {
++            ds41_iq_grouped_kernel<TD, true, DS41_PREFILL_STRIPES, 12, DS41_PREFILL_ROWS>
++                <<<dim3(5120 / DS41_PREFILL_ROWS, grid.y * DS41_PREFILL_STRIPES), 256, 0, s>>>(
++                    grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
++            return;
++        }
++        // Small decode groups do not amortize the shared activation tile.
+         if (ds41_iq && grid.y >= 4) {
+             ds41_iq_grouped_kernel<TD, true><<<dim3(5120 / 32, grid.y), 256, 0, s>>>(
+                 grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+@@ -6776,9 +6806,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     const bool prom_large = cap_groups > 0 && cap_entries / cap_groups >= 64;
+     const bool v1 = g_grouped_v1;
+     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
++    const bool ds41_prefill = cap_entries > 96 && cap_entries <= 4096 * 6 && gy <= 384;
+     const bool ds41_iq = L.n_embd == 5120 && L.n_ff == 2304 && L.tail_off == 0 && L.had_block == 0 &&
+                          L.act == 0 && !L.gu_nib && (L.up_type < 0 || L.up_type == L.gu_type) &&
+-                         cap_entries <= 96 && gy == cap_groups && !v1 && !g_old_kernels && g_stage_grid &&
++                         (cap_entries <= 96 || ds41_prefill) && gy == cap_groups && !v1 && !g_old_kernels && g_stage_grid &&
+                          !g_no_sub16_gu && ds41_iq_device();
+     const int gu_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_embd == 2560 && gu_split(L.gu_type) &&
+                          gu_qk(L.gu_type) != 128 && L.gu_type != 12 && L.gu_type != 13) ? 16 : GU_ROWS;   // qk 128 (APR trellis): no sub-16 rows, see launch_gu
+@@ -6878,7 +6909,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+         // PROM prompt-batch kernel (fork slice xk-kernels); the SwiGLU + q8_1 pass below is the caller's
+     } else if (situ || !expdec_gu(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up))   // STRATA_EXPDEC=1
+     switch (L.gu_type) {
+-#define STRATA_GU(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, ds41_iq); break;
++#define STRATA_GU(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, ds41_iq, ds41_prefill); break;
+         STRATA_GU_FMTS(STRATA_GU)
+         STRATA_GU_FMTS_FORK(STRATA_GU)
+ #undef STRATA_GU
+@@ -6958,7 +6989,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+         // PROM prompt-batch kernel (fork slice xk-kernels)
+     } else if (!expdec_down(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out))   // STRATA_EXPDEC=1
+     switch (L.d_type) {
+-#define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, ds41_iq); break;
++#define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, ds41_iq, ds41_prefill); break;
+         STRATA_D_FMTS(STRATA_DOWN)
+         STRATA_D_FMTS_FORK(STRATA_DOWN)
+ #undef STRATA_DOWN
+diff --git a/src/prefill/moe_mmq.cu b/src/prefill/moe_mmq.cu
+index 6d6e3472b..4226eabd9 100644
+--- a/src/prefill/moe_mmq.cu
++++ b/src/prefill/moe_mmq.cu
+@@ -614,49 +614,33 @@ static __global__ void compact_mmq_128(
+     const int t = threadIdx.x + 32*threadIdx.y;
+     if (t < J) selected[t] = t < count ? ids[low+t] : 0;
+     __syncthreads();
+-    // Keep the 128-column map and the full K range for every expert.
+-    // Only the final tile can have 1..48 live rows. The choice is
+-    // uniform within the CTA. J=48 places tile_y after selected[0..47]
+-    // and needs less shared memory than J=128 with the same X layout.
+-    constexpr int tail = 48;
+-    constexpr auto full = ggml_cuda_mmq_get_config(type, J, false, GGML_PREC_Q8);
+-    constexpr auto last = ggml_cuda_mmq_get_config(type, tail, false, GGML_PREC_Q8);
+-    if constexpr (last.type == type && last.J == tail && last.I == I && last.nthreads == full.nthreads &&
+-                  last.rows_per_warp() == full.rows_per_warp() && last.sram_layout == full.sram_layout &&
+-                  last.K_vram == full.K_vram && last.stream_k && !last.fallback) {
+-        constexpr int H = 5120, FF = 2304;
+-        const bool projection = (gridDim.x == FF/I && stride_row_x == H/256) ||
+-                                (gridDim.x == H/I && stride_row_x == FF/256);
+-        if (projection && count > 0 && count <= tail) {
+-            // The 16-column variant changes the mapping of output
+-            // rows to warps. Each output still runs the identical K
+-            // loop with no reduction across threads or blocks.
+-            constexpr auto tiny = ggml_cuda_mmq_get_config(type, 16, false, GGML_PREC_Q8);
+-            static_assert(tiny.type == type && tiny.I == I && tiny.J == 16 &&
+-                          tiny.nthreads == full.nthreads && tiny.rows_per_warp() == 16 &&
+-                          tiny.K_vram == full.K_vram && tiny.sram_layout == full.sram_layout &&
+-                          tiny.stream_k && !tiny.fallback);
+-            if (count <= 16) {
+-                mul_mat_q_process_tile<type,16,false,false,GGML_PREC_Q8,false>(
+-                    x,nullptr,z*stride_channel_x+i*stride_row_x,
+-                    y+low*(sizeof(block_q8_1_mmq)/sizeof(int)),selected,dst+i,
+-                    nullptr,nullptr,ggml_glu_op{},0.f,stride_row_x,ncols_y,stride_col_dst,
+-                    I-1,count-1,0,stride_row_x);
+-                return;
+-            }
+-            mul_mat_q_process_tile<type,tail,false,false,GGML_PREC_Q8,false>(
+-                x,nullptr,z*stride_channel_x+i*stride_row_x,
+-                y+low*(sizeof(block_q8_1_mmq)/sizeof(int)),selected,dst+i,
+-                nullptr,nullptr,ggml_glu_op{},0.f,stride_row_x,ncols_y,stride_col_dst,
+-                I-1,count-1,0,stride_row_x);
+-            return;
+-        }
++    // The CTA and K loop are unchanged. Only the last tile may use
++    // a narrower existing MMQ specialization. All threads choose the
++    // same width, and each output still accumulates its entire K.
++    const auto run = [&]<int W>() {
++        constexpr auto full = ggml_cuda_mmq_get_config(type,J,false,GGML_PREC_Q8);
++        constexpr auto cfg = ggml_cuda_mmq_get_config(type,W,false,GGML_PREC_Q8);
++        static_assert(cfg.type == type && cfg.I == I && cfg.J == W && cfg.nthreads == full.nthreads &&
++                      cfg.rows_per_warp() == (W < 48 ? 16 : 32) && cfg.sram_layout == full.sram_layout &&
++                      cfg.K_vram == full.K_vram && cfg.stream_k && !cfg.fallback);
++        mul_mat_q_process_tile<type,W,false,false,GGML_PREC_Q8,false>(
++            x,nullptr,z*stride_channel_x+i*stride_row_x,
++            y+low*(sizeof(block_q8_1_mmq)/sizeof(int)),selected,dst+i,
++            nullptr,nullptr,ggml_glu_op{},0.f,stride_row_x,ncols_y,stride_col_dst,
++            I-1,count-1,0,stride_row_x);
++    };
++    constexpr int H = 5120, FF = 2304;
++    const bool projection = (gridDim.x == FF/I && stride_row_x == H/256) ||
++                            (gridDim.x == H/I && stride_row_x == FF/256);
++    if (projection && count > 0 && count <= 80) {
++        if      (count <=  8) run.template operator()<8>();
++        else if (count <= 16) run.template operator()<16>();
++        else if (count <= 32) run.template operator()<32>();
++        else if (count <= 48) run.template operator()<48>();
++        else                  run.template operator()<80>();
++    } else {
++        run.template operator()<J>();
+     }
+-    mul_mat_q_process_tile<type,J,false,false,GGML_PREC_Q8,false>(
+-        x,nullptr,z*stride_channel_x+i*stride_row_x,
+-        y+low*(sizeof(block_q8_1_mmq)/sizeof(int)),selected,dst+i,
+-        nullptr,nullptr,ggml_glu_op{},0.f,stride_row_x,ncols_y,stride_col_dst,
+-        I-1,count-1,0,stride_row_x);
+ #else
+     NO_DEVICE_CODE;
+ #endif
+@@ -715,23 +699,30 @@ static bool try_compact_mmq(const mmq_args& a, const int32_t* b, cudaStream_t st
+             !old.stream_k || old.fallback || mmq_get_nbytes_shared(old,info.cc) > info.smpbo) return false;
+     }
+     Compact128 map{};
+-    int used=0, old_cost=0, cost=0;
++    int used=0, tiny=512, old_cost=0, cost=0;
+     for (int e=0;e<a.nchannels_x;++e) {
+         if (b[e+1]<=b[e] || b[e+1]>a.ncols_dst) return false;
+         const int rows=b[e+1]-b[e];
+         if (rows>a.ncols_max) return false;
+         if (short_batch) {
+-            // Same fixed cost estimate as short_rows_j, but charge only
+-            // the last tile at its actual width. Keep a 10% margin.
++            // Preserve the original conservative 16/48/128 estimate
++            // and 10% margin when deciding whether to use this grid.
+             const int rem = rows % 128;
+             old_cost += ((rows+a.J_best-1)/a.J_best)*(a.J_best+48);
+             cost += (rows/128)*(128+48) + (rem ? 48 + (rem<=16 ? 16 : rem<=48 ? 48 : 128) : 0);
+         }
+         for (int j=0;j*128<rows;++j) {
+-            if (used == 512) return false;
+-            map.pairs[used++]=(e<<16)|j;
++            if (used == tiny) return false;
++            // Keep long tiles together and let short tiles fill the
++            // last wave. Both groups still launch in one grid.
++            const int at = rows-j*128 <= 16 ? --tiny : used++;
++            map.pairs[at]=(e<<16)|j;
+         }
+     }
++    if (tiny < 512) {
++        std::memmove(map.pairs+used,map.pairs+tiny,(512-tiny)*sizeof(int));
++        used += 512-tiny;
++    }
+     if (short_batch ? 10*cost > 9*old_cost : used*3 > a.nchannels_x*((a.ncols_max+127)/128)) return false;
+     switch (t) {
+         case GGML_TYPE_IQ1_M:   compact_launch_128<GGML_TYPE_IQ1_M>(a,stream,map,used); break;
+diff --git a/tools/v41/engine/ds41_dense.cpp b/tools/v41/engine/ds41_dense.cpp
+index 5d444887f..d02e80133 100644
+--- a/tools/v41/engine/ds41_dense.cpp
++++ b/tools/v41/engine/ds41_dense.cpp
+@@ -113,6 +113,27 @@ static ggml_tensor * router_w(ggml_context * gc, ggml_tensor * w, int64_t n) {
+     return w->type == GGML_TYPE_BF16 && n > 1 ? ggml_cast(gc, w, GGML_TYPE_F32) : w;
+ }
+ 
++// sm120 is the current device's ordinary CUDA buffer type, null elsewhere.
++// The 2/3-column router uses FP32 MMVF. Present those columns as
++// independent channels of the same one-column BF16 MMVF instead.
++// Keep the wider TF32 kernels and every non-matching call unchanged.
++static ggml_tensor * router_product(ggml_context * gc, ggml_tensor * w,
++                                    ggml_tensor * fn, ggml_backend_buffer_type_t sm120) {
++    const int64_t n = fn->ne[1];
++    if (sm120 && w->buffer && ggml_backend_buffer_get_type(w->buffer) == sm120 &&
++        (n == 2 || n == 3) && w->type == GGML_TYPE_BF16 && fn->type == GGML_TYPE_F32 &&
++        w->ne[0] == 5120 && w->ne[1] == 384 && w->ne[2] == 1 && w->ne[3] == 1 &&
++        fn->ne[0] == 5120 && fn->ne[2] == 1 && fn->ne[3] == 1 &&
++        ggml_is_contiguous(w) && ggml_is_contiguous(fn)) {
++        ggml_tensor * mm = ggml_mul_mat(gc, w, ggml_reshape_3d(gc, fn, 5120, 1, n));
++        ggml_mul_mat_set_prec(mm, GGML_PREC_F32);
++        return ggml_reshape_2d(gc, mm, 384, n);
++    }
++    ggml_tensor * mm = ggml_mul_mat(gc, router_w(gc, w, n), fn);
++    ggml_mul_mat_set_prec(mm, GGML_PREC_F32);
++    return mm;
++}
++
+ // The decode graphs are built once and reused; stamping a uid lets ggml-cuda reuse its captured CUDA graph.  One
+ // allocator serves every cached graph (they run one at a time); when it has to grow, every graph allocated before
+ // is re-allocated on its next use (the epoch), as tools/ds4/ds4_dense.cpp alloc_graph does.
+@@ -260,6 +281,7 @@ struct Ds41Dense::Impl {
+     ggml_tensor * o_la2 = nullptr;        // I32 [16, NC]  STRATA_LA2: layer il+2's top 16, predicted in this layer's graph
+     ggml_tensor * o_xids = nullptr;       // I32 [NU, NC]  route meter (smart router): the exact top-NU
+     ggml_tensor * o_xwts = nullptr;       // [NU, NC]      ... and their normalized weights
++    ggml_tensor * rbias_all = nullptr; // contiguous per-layer selection biases
+     ggml_tensor * rknob = nullptr;        // F32 [kRK + 1, 2] smart router: protect / pool rank selectors (set_route_select)
+     ggml_tensor * routed = nullptr;       // [D, NC]
+     ggml_tensor * cand = nullptr;         // I32 [CB, NC]  candidate blocks of cand_layer
+@@ -277,6 +299,9 @@ struct Ds41Dense::Impl {
+         ggml_tensor * raw = nullptr;      // [DH, RAW]       window K (= V), post-RoPE
+         ggml_tensor * comp = nullptr;     // [DH, cmax + 1]  compressed KV (kv sources); row cmax = spare
+         ggml_tensor * idxk = nullptr;     // [ID, cmax + 1]  indexer keys (kv sources)
++        // Extra projection rows of the current verification pass only.
++        // These never participate in snapshots, handoffs or slot restore.
++        ggml_tensor * verify_kv = nullptr, * verify_sc = nullptr;
+         ggml_tensor * st_kv = nullptr;    // [DH, 2]         ratio-2 compressor state (values)
+         ggml_tensor * st_sc = nullptr;    // [DH, 2]         ... (scores)
+         ggml_tensor * sel = nullptr;      // I32 [ITOP, NC]  top-k rows (index sources)
+@@ -383,7 +408,8 @@ struct Ds41Dense::Impl {
+     std::vector<void *> pack_dst;
+     std::vector<size_t> pack_off, pack_sz;
+     ggml_tensor * i_lastblk = nullptr;    // F32 [NC]   (nvis - 1) / block size: the pinned candidate block (ratio 1)
+-    ggml_tensor * i_eng[2] = {};          // F32 [EC * ED, NC]  Engram rows
++    ggml_tensor * i_eng[2] = {};          // [EC * ED, NC]  Engram rows
++    ggml_tensor * i_eng_idx = nullptr;    // local columns when the original IQ4_NL bytes are uploaded
+     ggml_tensor * neg_ramp = nullptr;     // F32 [cmax1]  -i     (constant)
+     ggml_tensor * blk_ramp = nullptr;     // F32 [cmax1 / CBS + 1]  i (constant)
+     ggml_tensor * zpad16 = nullptr;       // F16 [DH, 1] zeros: the flash-attn key padding (STRATA_ATTN_F16_GATHER)
+@@ -455,8 +481,9 @@ struct Ds41Dense::Impl {
+     // STRATA_ATTN_AHEAD: finish_predict_attn queued layer ahead_il's attention graph + readbacks (-1 = none); ev_pred
+     // marks its prediction readback
+     int ahead_il = -1;
++    uint64_t pair_sources = 0, pair_saved = 0;
+     uint64_t verify_epoch = 0;
+-    ggml_cgraph * verify_graph = nullptr; // only the compute, no readback yet
++    ggml_cgraph * verify_graph = nullptr; // attention + pinned route copies + shared expert
+     ggml_backend_event_t ev_pred = nullptr;
+     // STRATA_ATTN_TAIL: the single-token attention graphs leave the FFN hc mixes + the shared expert to a tail graph
+     // (build_attn_tail) queued behind the routing readbacks; ev_route marks those readbacks.  tail_pending: a tail may
+@@ -490,6 +517,7 @@ struct Ds41Dense::Impl {
+     // rows are on the card (engram_ready), so they run beside this chunk's layers 1.. instead of only layer 0
+     std::shared_ptr<Ds41Engram::Batch> eng_ahead;
+     int64_t eng_ahead_pos0 = -1;
++    bool eng_ahead_packed = false;
+     int eng_ahead_n = 0, eng_ahead_slot = -1;
+     std::vector<int> eng_next_tids;
+     int64_t eng_next_pos0 = -1;
+@@ -1847,7 +1875,9 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+     // ---- Engram (model.py Engram.forward), before the block, on the hc state
+     ggml_tensor * x = b.cols3(im.x_state, D, HC, n, col0);
+     if (L.eslot >= 0 && im.engram.enabled()) {
+-        ggml_tensor * rows = b.cols2(im.i_eng[L.eslot], im.EC * im.ED, n, col0);
++        ggml_tensor * rows = im.i_eng_idx
++            ? ggml_get_rows(gc, im.i_eng[L.eslot], b.v1(im.i_eng_idx, n, (size_t) col0 * sizeof(int32_t)))
++            : b.cols2(im.i_eng[L.eslot], im.EC * im.ED, n, col0);
+         ggml_tensor * kv = ua_lora(im, gc, il, "engram_kv", im.MM(gc, il, "engram_kv.weight", rows), rows);          // [(HC+1) D, n]
+         ggml_tensor * key = ggml_view_3d(gc, kv, D, HC, n, (size_t) D * 4, kv->nb[1], 0);
+         ggml_tensor * val = ggml_view_3d(gc, kv, D, 1, n, (size_t) D * 4, kv->nb[1], (size_t) HC * D * 4);
+@@ -1997,6 +2027,16 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+                                                  b.v1(im.i_sslot, k, (size_t) gp.sslot_off * 4)));
+                     late.push_back(ggml_set_rows(gc, SL.st_sc, ggml_view_2d(gc, ssc, DH, k, ssc->nb[1], (size_t) (gk - k) * ssc->nb[1]),
+                                                  b.v1(im.i_sslot, k, (size_t) gp.sslot_off * 4)));
++                    // Save the rows that cannot fit in the two parity slots.
++                    // Only the three ratio-2 KV sources need these projections.
++                    if (verify_hc && L.verify_kv && !im.rows_mode && col0 == 0 &&
++                        gk == n && n > 2 && n <= Ds41Dense::kMaxRows) {
++                        auto prefix = [&](ggml_tensor * t) {
++                            return ggml_view_2d(gc, t, DH, n - 2, t->nb[1], 0);
++                        };
++                        late.push_back(ggml_cpy(gc, prefix(skv), prefix(L.verify_kv)));
++                        late.push_back(ggml_cpy(gc, prefix(ssc), prefix(L.verify_sc)));
++                    }
+                 }
+                 latent = b.rms_w(latent, im.BL(il, "attn_compressor_norm.weight"));
+                 ggml_tensor * cpos = b.v1(im.i_cpos[r], gk, (size_t) gc0 * 4);
+@@ -2298,8 +2338,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
+     ggml_tensor * fn = b.rms_w(xffn, im.BL(il, "ffn_norm.weight"));                             // [D, n]
+ 
+     // ---- router (model.py Gate): sqrt(softplus), top-k on score + bias, weights from the raw scores
+-    ggml_tensor * rl = ggml_mul_mat(gc, router_w(gc, im.BL(il, "ffn_gate_inp.weight"), fn->ne[1]), fn);
+-    ggml_mul_mat_set_prec(rl, GGML_PREC_F32);
++    ggml_tensor * rl = router_product(gc, im.BL(il, "ffn_gate_inp.weight"), fn, verify_hc ? im.oa_direct_buft : nullptr);
+     static const float rb_margin = std::getenv("STRATA_RB_MARGIN") ? (float) std::atof(std::getenv("STRATA_RB_MARGIN")) : -1.0f;
+ #if defined(STRATA_DSV41_ROUTE_OP)
+     // -DSTRATA_DSV41_ROUTE_OP=ON (the ops are in tools/xolotl/ggml/xolotl-ggml.patch): the flat-bias router
+@@ -2560,7 +2599,9 @@ static ggml_cgraph * build_attn_kv_only(Ds41Dense::Impl & im, ggml_context * gc,
+ 
+     ggml_tensor * x = b.cols3(im.x_state, D, HC, n, col0);
+     if (L.eslot >= 0 && im.engram.enabled()) {   // the Engram add still feeds the K/V + compressor projections
+-        ggml_tensor * rows = b.cols2(im.i_eng[L.eslot], im.EC * im.ED, n, col0);
++        ggml_tensor * rows = im.i_eng_idx
++            ? ggml_get_rows(gc, im.i_eng[L.eslot], b.v1(im.i_eng_idx, n, (size_t) col0 * sizeof(int32_t)))
++            : b.cols2(im.i_eng[L.eslot], im.EC * im.ED, n, col0);
+         ggml_tensor * kv = ua_lora(im, gc, il, "engram_kv", im.MM(gc, il, "engram_kv.weight", rows), rows);
+         ggml_tensor * key = ggml_view_3d(gc, kv, D, HC, n, (size_t) D * 4, kv->nb[1], 0);
+         ggml_tensor * val = ggml_view_3d(gc, kv, D, 1, n, (size_t) D * 4, kv->nb[1], (size_t) HC * D * 4);
+@@ -2642,8 +2683,7 @@ static ggml_cgraph * build_predict(Ds41Dense::Impl & im, ggml_context * gc, int
+     ggml_cgraph * gf = ggml_new_graph_custom(gc, 64, false);
+     const int64_t D = im.D, HC = im.HC;
+     ggml_tensor * x = ggml_dsv4_hc_pre(gc, b.cols3(im.x_state, D, HC, n), b.cols2(im.pre_state, HC, n));
+-    ggml_tensor * rl = ggml_mul_mat(gc, router_w(gc, im.BLpred(il), n), b.rms_w(x, im.BL(il, "ffn_norm.weight")));
+-    ggml_mul_mat_set_prec(rl, GGML_PREC_F32);
++    ggml_tensor * rl = router_product(gc, im.BLpred(il), b.rms_w(x, im.BL(il, "ffn_norm.weight")), im.oa_direct_buft);
+     ggml_tensor * rb = ggml_reshape_2d(gc, im.ly[(size_t) il].rbias, im.NE, 1);
+     if (route_fuse() && !im.cpu) {   // STRATA_ROUTE_FUSE: the same top 16 in one op
+         *out = ggml_dsv41_route(gc, rl, im.BL(il, "exp_probs_b.bias"), rb, nullptr, nullptr, 16, false, 1.0f);
+@@ -2679,8 +2719,7 @@ static ggml_cgraph * build_finish_predict_n(Ds41Dense::Impl & im, ggml_context *
+     ggml_tensor * st = ggml_cpy(gc, x, b.cols3(im.x_state, D, HC, n, 0));
+     ggml_build_forward_expand(gf, st);
+     ggml_tensor * xp = ggml_dsv4_hc_pre(gc, st, b.cols2(im.pre_state, HC, n));
+-    ggml_tensor * rl = ggml_mul_mat(gc, router_w(gc, im.BLpred(next_il), n), b.rms_w(xp, im.BL(next_il, "ffn_norm.weight")));
+-    ggml_mul_mat_set_prec(rl, GGML_PREC_F32);
++    ggml_tensor * rl = router_product(gc, im.BLpred(next_il), b.rms_w(xp, im.BL(next_il, "ffn_norm.weight")), im.oa_direct_buft);
+     ggml_tensor * rb = ggml_reshape_2d(gc, im.ly[(size_t) next_il].rbias, im.NE, 1);
+     if (route_fuse() && !im.cpu) {
+         *pout = ggml_dsv41_route(gc, rl, im.BL(next_il, "exp_probs_b.bias"), rb, nullptr, nullptr, 16, false, 1.0f);
+@@ -3091,9 +3130,43 @@ void Ds41Dense::clear_vision() {
+     im.n_vis = 0;
+ }
+ 
++static bool packed_engram(const Ds41Dense::Impl & im) {
++    return im.oa_direct_buft && im.EC == 24 && im.ED == 256 && im.engram.can_pack_iq4();
++}
++
++// In a single-stage batch the layers run in order and every index
++// consumer reads the latest source. A new source replaces the previous
++// selection only after all of that selection's consumers have finished.
++// Embeddings are dead at the end of begin_batch, before the first routed
++// sum. Check the dependency chain before advertising any memory saving.
++size_t Ds41Dense::batch_column_saving(int64_t width) const {
++    const Impl & im = *p_;
++    if (!im.cfg.elastic_cols || !wide_prompt() || im.cpu || im.lp.on || im.slots.size() != 1 ||
++        im.layer_lo != 0 || im.layer_hi != im.nl || im.NCmax <= im.S || width <= im.S) return 0;
++    int64_t last = -1;
++    // In the GPU-only wide call, the final weighted sum is the
++    // first write to routed. The last class has consumed every o_fn
++    // row by then. i_emb was already dead before o_fn was written.
++    size_t words = 2 * (size_t) im.D;
++    for (int64_t l = 0; l < im.nl; ++l) {
++        const auto & L = im.ly[(size_t) l];
++        if (L.idx_src) {
++            if (last >= 0) words += 2 * (size_t) im.ITOP;
++            last = l;
++        }
++        if (L.ratio && (last < 0 || L.idxl != last)) return 0;
++    }
++    // Keep one device span of FP32 expansion out of the credit.
++    if (packed_engram(im)) {
++        const int64_t extra = (im.S * im.EC * im.ED + width - 1) / width;
++        words += (size_t) (2 * im.EC * (im.ED - 36) - 1 - extra);
++    }
++    return 4 * words;
++}
++
+ // The NC-column tensors (see Impl::nctx): (re)created for `NC` columns, zeroed.  Every one is per-pass scratch (a pass
+ // writes the columns it reads), so a resize between passes loses nothing.
+-static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
++static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err, bool reuse = false) {
+     if (im.nbuf) { ggml_backend_buffer_free(im.nbuf); im.nbuf = nullptr; }
+     if (im.nctx) { ggml_free(im.nctx); im.nctx = nullptr; }
+     // Both the batch scheduler and set_columns() use NC to skip an allocation.
+@@ -3121,16 +3194,21 @@ static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
+         im.o_xids = ggml_new_tensor_2d(c, GGML_TYPE_I32, im.NU, NC);
+         im.o_xwts = ggml_new_tensor_2d(c, GGML_TYPE_F32, im.NU, NC);
+     }
+-    im.routed = ggml_new_tensor_2d(c, GGML_TYPE_F32, D, NC);
++    im.routed = reuse ? im.o_fn : ggml_new_tensor_2d(c, GGML_TYPE_F32, D, NC);
+     im.cand = ggml_new_tensor_2d(c, GGML_TYPE_I32, im.CB, NC);
++    ggml_tensor * sel = nullptr, * mask = nullptr;
+     for (int64_t l = 0; l < (int64_t) im.ly.size(); ++l) {
+         if (!im.active_layer(l)) continue;
+         auto & L = im.ly[(size_t) l];
+         if (!L.idx_src) continue;
+-        L.sel = ggml_new_tensor_2d(c, GGML_TYPE_I32, im.ITOP, NC);
+-        L.selm = ggml_new_tensor_2d(c, GGML_TYPE_F32, im.ITOP, NC);
++        if (!reuse || !sel) {
++            sel = ggml_new_tensor_2d(c, GGML_TYPE_I32, im.ITOP, NC);
++            mask = ggml_new_tensor_2d(c, GGML_TYPE_F32, im.ITOP, NC);
++        }
++        L.sel = sel;
++        L.selm = mask;
+     }
+-    im.i_emb = ggml_new_tensor_2d(c, GGML_TYPE_F32, D, NC);
++    im.i_emb = reuse ? im.routed : ggml_new_tensor_2d(c, GGML_TYPE_F32, D, NC);
+     im.i_pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, NC);
+     im.i_img = im.vision ? ggml_new_tensor_1d(c, GGML_TYPE_F32, NC) : nullptr;   // vision: the image-position mask
+     im.i_widx = ggml_new_tensor_1d(c, GGML_TYPE_I32, im.SWA * NC);
+@@ -3149,7 +3227,10 @@ static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
+     im.i_sscol = ggml_new_tensor_1d(c, GGML_TYPE_I32, 2 * std::min<int64_t>(NC, Ds41Dense::kMaxRows));
+     for (int r = 1; r <= 2; ++r) im.i_cbase[r] = ggml_new_tensor_1d(c, GGML_TYPE_F32, NC);
+     im.i_lastblk = ggml_new_tensor_1d(c, GGML_TYPE_F32, NC);
+-    for (int e = 0; e < 2; ++e) im.i_eng[e] = ggml_new_tensor_2d(c, GGML_TYPE_F32, im.EC * im.ED, NC);
++    const bool iq4 = reuse && packed_engram(im);
++    im.i_eng_idx = iq4 ? ggml_new_tensor_1d(c, GGML_TYPE_I32, NC) : nullptr;
++    for (int e = 0; e < 2; ++e)
++        im.i_eng[e] = ggml_new_tensor_2d(c, iq4 ? GGML_TYPE_IQ4_NL : GGML_TYPE_F32, im.EC * im.ED, NC);
+     im.abl_v = im.abl_v_h.empty() ? nullptr : ggml_new_tensor_2d(c, GGML_TYPE_F32, D, 1);
+     im.abl_rs = im.abl_v_h.empty() ? nullptr : ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, D);
+     // STRATA_VRAM_TRACE: WHICH state tensor owns the columns' VRAM (s13c: a batch's state alloc was 2.45-2.76 GiB and
+@@ -3165,6 +3246,11 @@ static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
+     im.nbuf = ggml_backend_alloc_ctx_tensors(c, im.backend);
+     if (!im.nbuf) { err = "cannot allocate " + std::to_string(NC) + " state columns"; return false; }
+     ggml_backend_buffer_clear(im.nbuf, 0);
++    if (im.i_eng_idx) {
++        std::vector<int32_t> id((size_t) NC);
++        for (int64_t i = 0; i < NC; ++i) id[(size_t) i] = (int32_t) i;
++        ggml_backend_tensor_set(im.i_eng_idx, id.data(), 0, id.size() * sizeof(int32_t));
++    }
+     if (im.abl_v) {
+         ggml_backend_tensor_set(im.abl_v, im.abl_v_h.data(), 0, (size_t) D * 4);
+         ggml_backend_tensor_set(im.abl_rs, im.abl_rs_h.data(), 0, (size_t) D * 4);
+@@ -3173,7 +3259,7 @@ static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
+     return true;
+ }
+ 
+-bool Ds41Dense::set_columns(int nc) {
++bool Ds41Dense::set_columns(int nc, bool layer_major) {
+     Impl & im = *p_;
+     const int64_t want = std::max<int64_t>(im.S, std::min<int64_t>(nc, im.NCmax));
+     if (want == im.NC) return true;
+@@ -3181,7 +3267,7 @@ bool Ds41Dense::set_columns(int nc) {
+     // every cached graph holds views of the old columns (their addresses are fixed at the first allocation), and the
+     // allocators remember graphs by address - all of it goes, and is rebuilt lazily for the new tensors
+     im.reset_graphs();
+-    return alloc_cols(im, want, im.err);
++    return alloc_cols(im, want, im.err, layer_major && batch_column_saving(want));
+ }
+ 
+ void Ds41Dense::Impl::reset_graphs() {
+@@ -3495,6 +3581,11 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
+                      slot0 / 1048576.0, (long long) cfg.ctx_max, (double) slot0 * NS / 1073741824.0, im.slab ? ", slabs" : "");
+     im.slots.assign((size_t) NS, Impl::Slot());
+     im.cur_slot = 0;
++    // Keep a single allocation for the common single-device case. Existing
++    // graphs and per-layer setters use aligned views of the same rows.
++    if (!cfg.head_only && !im.cpu && im.layer_lo == 0 && im.layer_hi == im.nl &&
++        im.NE == 384 && im.nl == 40 && !im.slab)
++        im.rbias_all = T(GGML_TYPE_F32, { im.NE, im.nl });
+     for (int sl = 1; sl < NS; ++sl) im.slots[(size_t) sl].ly.resize((size_t) im.nl);
+     for (int64_t l = 0; l < im.nl; ++l) {
+         auto & L = im.ly[(size_t) l];
+@@ -3502,13 +3593,20 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
+         if (!im.slab) {
+             L.raw = T(kvt, { im.DH, im.RAW });
+             L.raw_snap = T(kvt, { im.DH, im.RAW });
+-            L.rbias = T(GGML_TYPE_F32, { im.NE });   // zeroed with the buffer
++            L.rbias = im.rbias_all ? ggml_view_1d(im.sctx, im.rbias_all, im.NE, (size_t) l * im.rbias_all->nb[1])
++                                    : T(GGML_TYPE_F32, { im.NE });   // zeroed with the buffer
+             if (L.kv_src) {
+                 L.comp = T(comp_t, { im.DH, im.cmax[L.ratio] + 1 });
+                 L.idxk = T(idxk_t, { im.ID, im.cmax[L.ratio] + 1 });
+                 if (L.ratio == 2) {
+                     L.st_kv = T(GGML_TYPE_F32, { im.DH, 2 });
+                     L.st_sc = T(GGML_TYPE_F32, { im.DH, 2 });
++                    if (NS == 1 && im.oa_direct_buft && im.layer_lo == 0 && im.layer_hi == im.nl &&
++                        im.nl <= 64 && cfg.elastic_cols && !im.lp.on && std::getenv("STRATA_SERVE_DSPARK")) {
++                        im.pair_sources |= uint64_t(1) << l;
++                        L.verify_kv = T(GGML_TYPE_F32, { im.DH, Ds41Dense::kMaxRows - 2 });
++                        L.verify_sc = T(GGML_TYPE_F32, { im.DH, Ds41Dense::kMaxRows - 2 });
++                    }
+                     L.st_kv_snap = T(GGML_TYPE_F32, { im.DH, 2 });
+                     L.st_sc_snap = T(GGML_TYPE_F32, { im.DH, 2 });
+                 }
+@@ -3739,6 +3837,13 @@ void Ds41Dense::set_route_bias(int il, const float * bias) {
+     ggml_backend_tensor_set(im.ly[(size_t) il].rbias, bias, 0, (size_t) im.NE * 4);
+ }
+ 
++bool Ds41Dense::set_route_biases(const float * bias, int64_t layers, int64_t experts) {
++    auto * all = p_->rbias_all;
++    if (!all || all->ne[0] != experts || all->ne[1] != layers) return false;
++    ggml_backend_tensor_set(all, bias, 0, ggml_nbytes(all));
++    return true;
++}
++
+ bool Ds41Dense::set_route_select(int protect, int pool) {
+     Impl & im = *p_;
+     if (!im.rknob) return false;
+@@ -3882,7 +3987,8 @@ static bool engram_ready(Ds41Dense::Impl & im, bool layer_one = false) {
+             else
+                 im.engram.set_token(p, im.eng_next_tids[(size_t) t]);
+         }
+-        im.eng_ahead = im.engram.start(im.eng_next_pos0, nn, im.eng_rows, im.err);
++        im.eng_ahead_packed = im.i_eng_idx != nullptr;
++        im.eng_ahead = im.engram.start(im.eng_next_pos0, nn, im.eng_rows, im.err, im.eng_ahead_packed);
+         if (!im.eng_ahead) return false;
+         im.eng_ahead_pos0 = im.eng_next_pos0;
+         im.eng_ahead_n = nn;
+@@ -3900,7 +4006,8 @@ static bool engram_ahead_take(Ds41Dense::Impl & im, int64_t pos0, int n, bool &
+     if (!im.eng_ahead) return true;
+     std::shared_ptr<Ds41Engram::Batch> b = std::move(im.eng_ahead);
+     im.eng_ahead.reset();
+-    if (pos0 == im.eng_ahead_pos0 && n == im.eng_ahead_n && im.engram.history_slot() == im.eng_ahead_slot) {
++    if (pos0 == im.eng_ahead_pos0 && n == im.eng_ahead_n && im.engram.history_slot() == im.eng_ahead_slot &&
++        im.eng_ahead_packed == (im.i_eng_idx != nullptr)) {
+         im.eng_batch = std::move(b);
+         adopted = true;
+         if (std::getenv("STRATA_ENG_PROF") && ++im.eng_ahead_used % 4 == 0)
+@@ -3987,7 +4094,7 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
+         im.pack_sz.push_back(sz);
+     };
+     auto start_reads = [&]() {
+-        im.eng_batch = im.engram.start(pos0, n, im.eng_rows, im.err);
++        im.eng_batch = im.engram.start(pos0, n, im.eng_rows, im.err, im.i_eng_idx != nullptr);
+         if (!im.eng_batch) return false;
+         if (n > 64) im.first_table = FirstTable::fresh;
+         return true;
+@@ -4135,7 +4242,7 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0, bool pack
+         // STRATA_ENG_ASYNC=1: decode / verify passes start their reads here too and wait at layer 1 (engram_ready), so
+         // the ~2 ms of small random reads (the 990 EVO Plus on this PC) overlap layer 0.  Default: synchronous.
+         static const bool eng_async = std::getenv("STRATA_ENG_ASYNC") && std::getenv("STRATA_ENG_ASYNC")[0] == '1';
+-        if (n <= 64 && !eng_async) {   // decode / verify: the rows are needed at layer 1 - read them now (synchronously)
++        if (n <= 64 && !eng_async && !im.i_eng_idx) {   // decode / verify: the rows are needed at layer 1 - read them now (synchronously)
+             static const bool eprof = std::getenv("STRATA_ENG_PROF") != nullptr;
+             static double eng_ms = 0; static long eng_n = 0;
+             const auto te = std::chrono::steady_clock::now();
+@@ -4211,6 +4318,7 @@ static size_t verify_workspace(Ds41Dense::Impl & im, int64_t width) {
+ 
+ bool Ds41Dense::begin(const int * tids, int n, int pos0) {
+     Impl & im = *p_;
++    im.pair_saved = 0;
+     im.drop_ahead();
+     im.set_loop_pass(0);   // --loop-adapter: a pass starts on the core layers' own rings
+     if (n < 1 || n > im.NC || pos0 < 0 || pos0 + n > im.cfg.ctx_max) { im.err = "bad pass"; return false; }
+@@ -4905,8 +5013,9 @@ bool Ds41Dense::queue_tail(int il) {
+ extern bool ds41_cuda_attn_replay(ggml_backend_t, ggml_cgraph *, int);
+ #endif
+ 
+-// Push just the attention graph after the current prediction D2H.
+-// The ordinary attn_router still issues the result copies and shared FFN.
++// Queue both warm graphs after the prediction D2H. The host may
++// consume the prediction as soon as ev_pred completes. ev_route marks
++// the IDs and weights, before the independent shared expert graph.
+ static bool verify_after_prediction(Ds41Dense::Impl & im, int next_il) {
+ #ifdef DS41_HAVE_CUDA
+     const int64_t n = im.n;
+@@ -4918,21 +5027,37 @@ static bool verify_after_prediction(Ds41Dense::Impl & im, int next_il) {
+         !env_on("DS41_GRAPH_REUSE", true) || im.ly[(size_t) next_il].eslot >= 0) return true;
+     const int64_t r = im.ly[(size_t) next_il].ratio;
+     const int64_t cap = r ? im.pass_cap[r] : 0;
+-    const Ds41Dense::Impl::GKey key { next_il, 22, cap, n, im.cur_slot, im.lp_key(next_il) };
+-    const auto it = im.mgraphs.find(key);
+-    if (it == im.mgraphs.end() || !it->second || !it->second->uid) return true;
+-    const auto epoch = im.allo_dec.graph_epoch.find(it->second);
+-    if (epoch == im.allo_dec.graph_epoch.end() || epoch->second != im.allo_dec.epoch ||
+-        !ds41_cuda_attn_replay(im.backend, it->second, im.cfg.cuda_device)) return true;
++    auto replay = [&](Ds41Dense::Impl::GKey key) -> ggml_cgraph * {
++        const auto it = im.mgraphs.find(key);
++        if (it == im.mgraphs.end() || !it->second || !it->second->uid) return nullptr;
++        const auto epoch = im.allo_dec.graph_epoch.find(it->second);
++        if (epoch == im.allo_dec.graph_epoch.end() || epoch->second != im.allo_dec.epoch ||
++            !ds41_cuda_attn_replay(im.backend, it->second, im.cfg.cuda_device)) return nullptr;
++        return it->second;
++    };
++    const int lp = im.lp_key(next_il);
++    auto * attn = replay({ next_il, 22, cap, n, im.cur_slot, lp });
++    if (!attn) return true;
++    auto * shared = replay({ next_il, 21, 0, n, -1, lp });
++    if (!shared) return true;
+     if (!im.ev_pred) im.ev_pred = ggml_backend_event_new(ggml_backend_get_device(im.backend));
+-    if (!im.ev_pred) return true;
++    if (!im.ev_route) im.ev_route = ggml_backend_event_new(ggml_backend_get_device(im.backend));
++    if (!im.ev_pred || !im.ev_route) return true;
+     // The prediction readback precedes this event. It can be consumed while
+     // the following graph still owns the device scratch for this slot.
+     ggml_backend_event_record(im.ev_pred, im.backend);
+-    im.verify_graph = it->second;
++    im.verify_graph = attn;
+     im.verify_epoch = im.allo_dec.epoch;
+     im.ahead_il = next_il;
+-    if (!im.compute(it->second, true, true)) {
++    if (!im.compute(attn, true, true)) {
++        im.drop_ahead();
++        return false;
++    }
++    const size_t bytes = size_t(im.NU * n) * 4;
++    ggml_backend_tensor_get_async(im.backend, im.o_ids, im.rb_ids, 0, bytes);
++    ggml_backend_tensor_get_async(im.backend, im.o_wts, im.rb_wts, 0, bytes);
++    ggml_backend_event_record(im.ev_route, im.backend);
++    if (!im.compute(shared, true, true)) {
+         im.drop_ahead();
+         return false;
+     }
+@@ -4942,6 +5067,39 @@ static bool verify_after_prediction(Ds41Dense::Impl & im, int next_il) {
+     return true;
+ }
+ 
++bool Ds41Dense::restore_verified_even(int position) {
++#ifdef DS41_HAVE_CUDA
++    Impl & im = *p_;
++    const int64_t row = int64_t(position) - im.pos0;
++    if (!im.pair_sources || im.pair_saved != im.pair_sources || (position & 1) ||
++        row < 0 || row > im.n - 2 || im.n > kMaxRows || im.rows_mode || im.cur_slot ||
++        im.verify_graph || im.ahead_il >= 0 || im.tail_pending || im.tail_need >= 0) return false;
++    // The verifier and the following pass share stream zero. The raw KV
++    // window has kMaxRows of slack. Compressed rows beyond the committed
++    // prefix and the odd partner of this pair are rewritten by position.
++    auto stream = (cudaStream_t) ggml_backend_cuda_get_stream(im.backend);
++    if (!stream || im.RAW < im.SWA + im.n) return false;
++    // A single rejection leaves the even member in its own parity slot.
++    if (row == im.n - 2) return true;
++    for (const auto & L : im.ly) if (L.verify_kv) {
++        const size_t bytes = size_t(im.DH) * sizeof(float);
++        auto restore = [&](ggml_tensor * dst, ggml_tensor * src) {
++            return cudaMemcpyAsync(dst->data, (const uint8_t *) src->data + row * src->nb[1],
++                                   bytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
++        };
++        if (!restore(L.st_kv, L.verify_kv) || !restore(L.st_sc, L.verify_sc)) {
++            ggml_backend_synchronize(im.backend);
++            return false;  // normal refeed overwrites every even slot
++        }
++    }
++    im.pair_saved = 0;
++    return true;
++#else
++    (void) position;
++    return false;
++#endif
++}
++
+ void Ds41Dense::discard_verification() {
+     if (p_->verify_graph) p_->drop_ahead();
+ }
+@@ -5006,14 +5164,21 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
+     // that slot's rings / caches; swap_slots / bind_slot reset_graphs() drops it with the rest)
+     const bool mcached = !im.rows_mode && pass_graphs_on(n) && !use_fused_prefill;
+     const bool tail = im.tail_on && n == 1 && !im.rows_mode && !use_fused_prefill;   // STRATA_ATTN_TAIL (the cached single-token graphs)
+-    const bool queued_verify = im.verify_graph != nullptr;
+-    if (queued_verify) {
++    if (im.verify_graph) {
+         if (!mcached || !late || !im.tail_on || (graph_conc() & 5) != 5 || !verify_graph_matches(im, il, cap, n)) {
+             im.drop_ahead();
+             im.err = "queued verification graph mismatch";
+             return false;
+         }
+-        gf = im.verify_graph;
++        ggml_backend_event_synchronize(im.ev_route);
++        im.verify_graph = nullptr;
++        im.ahead_il = -1;
++        im.la_ok = im.la2_ok = false;
++        if (im.ly[(size_t) il].verify_kv && n >= 2) im.pair_saved |= uint64_t(1) << il;
++        std::memcpy(ids, im.rb_ids, (size_t) (im.NU * n) * 4);
++        std::memcpy(wts, im.rb_wts, (size_t) (im.NU * n) * 4);
++        *fn_dev = im.o_fn;
++        return true;
+     } else if (cached) {
+         const Impl::GKey key = im.rows_mode ? Impl::GKey { il, 8, im.rows_sig, n, -1 } : Impl::GKey { il, 1, cap, 1, im.cur_slot, im.lp_key(il) };
+         auto it = im.graphs.find(key);
+@@ -5028,6 +5193,7 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
+         gf = it->second;
+     } else if (mcached) {
+         const bool verify_hc = !prefill && late && im.tail_on && (graph_conc() & 5) == 5;
++        if (verify_hc && im.ly[(size_t) il].verify_kv && n >= 2) im.pair_saved |= uint64_t(1) << il;
+         gf = pass_graph(im, Impl::GKey { il, verify_hc ? 22 : 1, cap, n, im.cur_slot, im.lp_key(il) },
+                         [&](ggml_context * c) { return build_attn(im, c, il, n, 0, late, false, false, verify_hc); });
+     } else {
+@@ -5040,7 +5206,7 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
+     // the old sync: its node structs are freed right after)
+     const bool hooked = tail && im.rb_hook;   // STRATA_RB_HOOK: the graph writes the readbacks and the flag
+     if (hooked) *im.rb_flag_route = 0;
+-    const bool ok = queued_verify || im.compute(gf, cached || mcached, dense_async() && (cached || mcached));
++    const bool ok = im.compute(gf, cached || mcached, dense_async() && (cached || mcached));
+     if (gc) ggml_free(gc);
+     if (!ok) return false;
+     // one sync for the three readbacks (was one per tensor_get: 3 x 40 stream syncs per decode token)
+@@ -5070,10 +5236,6 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
+     } else {
+         ggml_backend_synchronize(im.backend);
+     }
+-    if (queued_verify) {
+-        im.verify_graph = nullptr;
+-        im.ahead_il = -1;
+-    }
+     if (late && !tail) {   // queued behind the readback; the caller's tier work runs beside it, the finish graph behind it
+         ggml_cgraph * gs = pass_graph(im, Impl::GKey { il, 21, 0, n, -1, im.lp_key(il) }, [&](ggml_context * c) { return build_shexp_late(im, c, il, n); });
+         if (!im.compute(gs, true, true)) return false;
+diff --git a/tools/v41/engine/ds41_dense.hpp b/tools/v41/engine/ds41_dense.hpp
+index b13f3156c..88d26b01a 100644
+--- a/tools/v41/engine/ds41_dense.hpp
++++ b/tools/v41/engine/ds41_dense.hpp
+@@ -217,6 +217,8 @@ public:
+     /// Selection-only routing bias for layer il (n_expert floats): added to the top-k score, not to the mixing weights.
+     /// Soft pruning (-penalty on cold experts) / cache-aware routing (+bonus on VRAM-resident ones).  Default 0.
+     void set_route_bias(int il, const float * bias);
++    // One row per layer. Returns false when the state has separate bias tensors.
++    bool set_route_biases(const float * bias, int64_t layers, int64_t experts);
+     /// Smart router ranks (built when STRATA_RB_SMART=1 or STRATA_RB_PROTECT / STRATA_RB_POOL is set): the exact
+     /// top-`protect` experts are always kept, and the bias only moves selections inside the exact top-`pool` (colibri's
+     /// CACHE_ROUTE window).  0 = off; both 0 = the flat bias.  False when this engine has no smart router.
+@@ -254,6 +256,9 @@ public:
+     /// launch / sync / readback less per layer.  top_ids gets the next layer's top n_top (<= 16) predicted experts.
+     bool finish_predict(int il, const float * routed_sum, int next_il, int * top_ids, int n_top);
+     // Drains an early graph if a pass is abandoned before attn_router.
++    // After a successful single-slot verification pass, restore the
++    // accepted even predecessor of the next odd token, if saved.
++    bool restore_verified_even(int position);
+     void discard_verification();
+     bool finish_predict_multi(int il, const float * routed_sum, int next_il, int * top_ids);
+     // Uses only an already allocated, warmed multi-row graph. Result
+@@ -376,7 +381,10 @@ public:
+     bool read_state_cols(int c0, int n, std::vector<float> & x);
+     /// Resize the state columns to max(S, min(nc, prompt_batch)) between passes (drops every cached graph); columns()
+     /// is the current count.  A no-op when unchanged.
+-    bool set_columns(int nc);
++    // Single-stage layer-major batches may overlay temporary columns.
++    // The owner must resize back to S before normal passes or later taps.
++    size_t batch_column_saving(int64_t width) const;
++    bool set_columns(int nc, bool layer_major = false);
+     int columns() const;
+     /// Gate tap: an index source layer's top-k rows of the current pass (n * K ints, token-major; K = min(cap, top-k))
+     /// and their visibility mask; empty for other layers.
+diff --git a/tools/v41/engine/ds41_engram.cpp b/tools/v41/engine/ds41_engram.cpp
+index 13b3d6680..abc8ce66a 100644
+--- a/tools/v41/engine/ds41_engram.cpp
++++ b/tools/v41/engine/ds41_engram.cpp
+@@ -871,7 +871,13 @@ void Ds41Engram::drop_cache() {
+     }
+ }
+ 
+-std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::vector<std::vector<float>> & out, std::string & err) {
++bool Ds41Engram::can_pack_iq4() const {
++    return tables_.size() == 2 && qtype_ == kIq4nl && cols_ == 24 && dim_ == 256 && wrow_ == 144 && !srow_;
++}
++
++std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::vector<std::vector<float>> & out, std::string & err,
++                                                      bool pack_iq4) {
++    if (pack_iq4 && !can_pack_iq4()) { err = "engram: unsupported packed layout"; return nullptr; }
+     const int64_t nel = (int64_t) tables_.size();
+     if (nel == 0) { err = "engram: no tables"; return nullptr; }
+     if (n <= 0) { err = "engram: empty batch"; return nullptr; }
+@@ -879,7 +885,7 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::v
+     std::vector<int64_t> ids((size_t) (nel * m));
+     for (int64_t e = 0; e < nel; ++e)
+         for (int64_t t = 0; t < n; ++t) hash(pos0 + t, (int) e, &ids[(size_t) ((e * n + t) * cols_)]);
+-    return start_ids(ids, n, out, err, n > 64);
++    return start_ids(ids, n, out, err, n > 64, pack_iq4);
+ }
+ 
+ bool Ds41Engram::rows_at(const int * slot, const int64_t * pos, int n, std::vector<std::vector<float>> & out, std::string & err) {
+@@ -897,12 +903,13 @@ bool Ds41Engram::rows_at(const int * slot, const int64_t * pos, int n, std::vect
+ 
+ // The reads of n rows' hash ids (ids[(e * n + t) * cols + c], every Engram slot e): start() and rows_at().
+ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start_ids(std::vector<int64_t> & ids, int n, std::vector<std::vector<float>> & out,
+-                                                         std::string & err, bool prompt) {
++                                                         std::string & err, bool prompt, bool pack_iq4) {
+     const int64_t nel = (int64_t) tables_.size();
+     auto b = std::make_shared<Batch>();
+     b->n = n;
+     b->out = &out;
+-    const int64_t cols = cols_, dim = dim_, wb = wrow_, srsz = srow_, m = n * cols;   // dim: floats a row; wb + srsz: raw bytes
++    const int64_t cols = cols_, wb = wrow_, srsz = srow_, m = n * cols;
++    const int64_t dim = pack_iq4 ? wb / sizeof(float) : dim_;  // output words per slot
+ 
+     int64_t first_end = 0;
+     out.resize((size_t) nel);
+@@ -1034,11 +1041,11 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start_ids(std::vector<int64_t> &
+         // The first table may include hits. Move the hit tasks (including
+         // those for table 1) between the two sets of reads. Now every write
+         // to table 0 belongs to the prefix, including boundary hit chunks.
+-        const bool split = prompt && nel == 2 && cols == 24 && dim == 256 &&
++        const bool split = prompt && nel == 2 && cols == 24 && dim_ == 256 &&
+                            qtype_ == kIq4nl && wb == 144 && !srsz && first_end < ng;
+         const int64_t first = split ? first_end + (t->n - ng) : 0;
+         if (split) bp->first_left.store(first, std::memory_order_relaxed);
+-        auto read_range = [this, bp, dim, wb, srsz, ng](int64_t a, int64_t c) {
++        auto read_range = [this, bp, dim, wb, srsz, ng, pack_iq4](int64_t a, int64_t c) {
+             uint8_t bw[4096 + 512], bs[1024];
+             auto & outv = *bp->out;
+ #if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+@@ -1064,7 +1071,8 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start_ids(std::vector<int64_t> &
+                         const auto & rb = bp->run_begin[(size_t) H.e];
+                         float * oe = outv[(size_t) H.e].data();
+                         float * o0 = oe + (size_t) (uint32_t) pk[rb[H.k]] * (size_t) dim;
+-                        deq_row(H.w, H.w + wb, o0);
++                        if (pack_iq4) std::memcpy(o0, H.w, (size_t) wb);
++                        else deq_row(H.w, H.w + wb, o0);
+                         for (uint32_t p = rb[H.k] + 1; p < rb[H.k + 1]; ++p)
+                             std::memcpy(oe + (size_t) (uint32_t) pk[p] * (size_t) dim, o0, (size_t) dim * sizeof(float));
+                     }
+@@ -1101,7 +1109,8 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start_ids(std::vector<int64_t> &
+                     }
+                     const uint32_t p0 = rb[uu];
+                     float * o0 = oe + (size_t) (uint32_t) pk[p0] * (size_t) dim;   // dequantize straight into the first slot
+-                    deq_row(w, s, o0);
++                    if (pack_iq4) std::memcpy(o0, w, (size_t) wb);
++                    else deq_row(w, s, o0);
+                     for (uint32_t p = p0 + 1; p < rb[uu + 1]; ++p)               // ... and share it with the row's other slots
+                         std::memcpy(oe + (size_t) (uint32_t) pk[p] * (size_t) dim, o0, (size_t) dim * sizeof(float));
+                 }
+diff --git a/tools/v41/engine/ds41_engram.hpp b/tools/v41/engine/ds41_engram.hpp
+index 6d4d98838..ce20b9b34 100644
+--- a/tools/v41/engine/ds41_engram.hpp
++++ b/tools/v41/engine/ds41_engram.hpp
+@@ -87,7 +87,11 @@ public:
+     /// finish and reports errors.  `out` must stay alive and untouched until wait() returns - it is the destination, not
+     /// a copy.  Lets a caller overlap a pass's reads with unrelated work (the dense half knows all hashes at begin()).
+     struct Batch;
+-    std::shared_ptr<Batch> start(int64_t pos0, int n, std::vector<std::vector<float>> & out, std::string & err);
++    // The optional IQ4_NL path stores each unmodified 144-byte row in 36
++    // words of out. Only the device expands that byte stream to 256 floats.
++    bool can_pack_iq4() const;
++    std::shared_ptr<Batch> start(int64_t pos0, int n, std::vector<std::vector<float>> & out, std::string & err,
++                                 bool pack_iq4 = false);
+     bool wait(const std::shared_ptr<Batch> & b, std::string & err);
+     /// Only a true return permits reading out[0] early. Hold all storage
+     /// fixed, keep the batch alive and still wait or discard it exactly once.
+@@ -147,7 +151,7 @@ private:
+     std::vector<int64_t> & hist_of(int s);
+     void hash_in(const std::vector<int64_t> & h, int64_t pos, int e, int64_t * out) const;
+     std::shared_ptr<Batch> start_ids(std::vector<int64_t> & ids, int n, std::vector<std::vector<float>> & out,
+-                                     std::string & err, bool initial = false);
++                                     std::string & err, bool initial = false, bool pack_iq4 = false);
+     void join_reads(const std::shared_ptr<Batch> & b) noexcept;
+     std::vector<int64_t> offsets_;   // [slot * cols + col] bucket range start
+     int64_t cols_ = 0, dim_ = 0;
+diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
+index 6d7adfbcf..f26aaef45 100644
+--- a/tools/v41/engine/ds41_generate.cpp
++++ b/tools/v41/engine/ds41_generate.cpp
+@@ -1752,6 +1752,11 @@ int main(int argc, char ** argv) {
+     // piece re-uploaded the whole layer over PCIe (1.97M vs 0.98M expert copies); the prompt has ~12 GiB of VRAM free
+     // (the VRAM expert cache is only seeded after the prompt, from the memory measured then)
+     const double chunk_budget = std::getenv("STRATA_CHUNK_BUDGET_GB") ? std::atof(std::getenv("STRATA_CHUNK_BUDGET_GB")) * 1e9 : 3.0e9;
++    // Keep independent input and output buffers if another worker
++    // can be consuming the input after the final local class.
++    // chunk_xdev_ok excludes remote helpers, and this path passes no
++    // host rows to chunk_cpu_post. A RemoteScope may still need x_dev.
++    const bool share_columns = wide && !pipe.enabled() && mc.remote_device < 0;
+     const int piece = wide ? std::max(1, PB)   // wide: the batch width was sized for its whole tier call
+                            : (int) std::max<int64_t>(1, (int64_t) chunk_budget / std::max<int64_t>(1, (int64_t) n_embd * 4 * (top_k + 3)));
+     // the prompt ids[0, n) at positions pos0..: last_logits = the last row; all_logits (if given) every row
+@@ -2100,7 +2105,7 @@ int main(int argc, char ** argv) {
+                     const auto set_cols = [&](int cols) -> bool {
+                         if (!pipe.enabled()) {
+                             if (cols <= dense.columns()) return true;
+-                            if (!dense.set_columns(cols)) { ferr = dense.last_error(); return false; }
++                            if (!dense.set_columns(cols, share_columns && !feed_yield)) { ferr = dense.last_error(); return false; }
+                             if (rdev1) rdev1 = dense.routed_dev();
+                             return true;
+                         }
+@@ -4458,6 +4463,16 @@ int main(int argc, char ** argv) {
+             feed_yield = nullptr;
+             persistent_chunk = nullptr;
+             bcap_n = 0;
++            // A failed full-width feed may still own prompt-only views.
++            // Restore normal columns before another turn can borrow them.
++            if (!ok && !kept && !prefill_cancelled && !pipe.enabled() && dc.elastic_cols &&
++                wide && dense.n_slots() == 1 && dense.columns() > S) {
++                dense.cancel_prompt_engram();
++                dense.release_pass();
++                tier.release_chunk();
++                if (!dense.set_columns(0)) ferr = dense.last_error();
++                if (rdev1) rdev1 = dense.routed_dev();
++            }
+             if (kept) {   // the batch is done: the tail slots back (exactly the evicted experts), decode biases on
+                 std::string kerr;
+                 for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).release_pass();
+-- 
+2.53.0
+

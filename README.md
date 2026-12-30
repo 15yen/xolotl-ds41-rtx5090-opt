@@ -1,74 +1,68 @@
-# Xolotl Opt v6 for RTX 5090
+# Xolotl Opt v7 for RTX 5090
 
 [日本語](docs/README.ja.md) · [Choose a mode](#2-choosing-between-fast-and-exact) · [Hardware and memory](#3-hardware-and-memory) · [Install from main](#6-quickstart-and-reproduction)
 
 Run **DeepSeek-V4.1-Flash-1214** (763B MoE) text inference with [Xolotl](https://github.com/Indras-Mirror/Xolotl) on one 32 GB RTX 5090. The tested system pairs a Ryzen 7 9700X with 96 GB of DDR5 and two NVMe drives.
 
-## 1. What changes in Opt v6?
+## 1. What changes in Opt v7?
 
-Opt v6 speeds up long prompts and follow-up edits by reusing experts on the GPU and overlapping reads with transfers. GSQ-RCO IQ2_XXS and the default, fast and exact model names are unchanged.
+Opt v7 finished the 45 requests in the [three-mode benchmark](benchmarks/scripts/bench_3modes_perf.py) in **244.53 s, down from 275.55 s in Opt v6 (11.26% less time)**. It batches expert work on the GPU, reuses weights during cache refills and processes fewer tokens when switching from reasoning to the answer. The model names, quantization and routing settings stay the same.
 
-**The standard setup uses about 15.1 GiB more SSD space than v5** for the larger mirror (+13.15 GiB) and the DSpark cache (+1.95 GiB). Extra RAM retention is optional and off by default. When upgrading, keep your Primary blob and [regenerate the mirror at a new path](#prepare-the-model-and-expert-blobs).
+**Storage and memory requirements are unchanged from v6.** The standard setup uses one 78.15 GiB mirror and a separate 1.95 GiB DSpark cache, about 15.1 GiB more in total than v5. Extra RAM retention remains optional and off by default. If you still use a v5 mirror, keep the matching Primary blob and [regenerate the mirror at a new path](#prepare-the-model-and-expert-blobs).
 
 ### Standard prefill performance in fast mode
 
-The first request processed **98,304 uncached tokens at 5,276.4 tok/s** and generated 128 tokens. The next three requests extended the same conversation. Both versions used LoRA at 1.0, vision on standby and greedy decoding with reasoning off.
+Fast processed **98,304 uncached tokens at 5,710.3 tok/s** and generated 128 tokens. Three follow-ups extended the same conversation. Both versions used GSQ-RCO IQ2_XXS, the Uncensored LoRA at 1.0, vision on standby and greedy decoding with reasoning off.
 
-| New input | Reused tokens | v5 (tok/s) | v6 (tok/s) | Speed increase |
+| New input | Reused tokens | v6 (tok/s) | v7 (tok/s) | Speed increase |
 |---|---:|---:|---:|---:|
-| 98,304 tokens | 0 | 3,770.3 | 5,276.4 | +39.9% |
-| +1,024 tokens | 98,304 | 327.9 | 359.6 | +9.7% |
-| +6,144 tokens | 99,328 | 860.8 | 1,143.3 | +32.8% |
-| +35 tokens | 105,472 | 29.6 | 32.0 | +8.2% |
+| 98,304 tokens | 0 | 5,306.9 | 5,710.3 | +7.6% |
+| +1,024 tokens | 98,304 | 367.2 | 370.4 | +0.9% |
+| +6,144 tokens | 99,328 | 1,163.7 | 1,503.1 | +29.2% |
+| +35 tokens | 105,472 | 32.3 | 37.7 | +16.6% |
 
-The v5 baseline uses the median of three runs on a local build after an upstream update. We measured v6 once with one mirror, a warm DSpark cache and extra RAM retention off. Percentages use unrounded prefill times. The older 96,092-token test below used a different prompt and a one-token reply.
+These are medians of three runs per version with the standard mirror, a warm DSpark cache and no extra RAM retention. Prefill counts only new input. The last request checks the answer after a long conversation. Fixed overhead accounts for much of the time on such a short input.
 
-### Previous standard benchmarks
+### Standard benchmarks
 
-In fast mode, the Opt v5 release increased decode speed with reasoning from **93.44 to 106.78 tok/s (+14.3%)** and prefill speed on a fresh 32K prompt from **2,633.2 to 3,307.1 tok/s (+25.6%)**.
+Each column shows **Opt v6 → v7** on one RTX 5090 capped at 450 W. Rates are in tok/s. Time to first token (TTFT) runs from request submission to the first text or reasoning fragment. The benchmark uses 15 requests per mode and excludes one warm-up per mode.
 
-Each column shows **Opt v4 → published Opt v5**. Rates are in tok/s and time to first token (TTFT) is in seconds. We compared one [saved v4 run](benchmarks/results/perf_3modes_identical.json) with one new run of the [same benchmark](benchmarks/scripts/bench_3modes_perf.py) on a single RTX 5090 capped at 450 W.
-
-| Workload | fast | exact | default (no suffix) |
+| Measurement | fast | exact | default |
 |---|---:|---:|---:|
-| Decode with reasoning | 93.44 → 106.78 | 46.32 → 53.13 | 103.82 → 126.07 |
-| Fresh 32K prefill | 2,633.2 → 3,307.1 | 2,620.4 → 3,234.4 | 2,256.7 → 2,736.3 |
-| Fresh 32K TTFT (s) | 12.53 → 9.99 | 12.59 → 10.21 | 14.60 → 12.06 |
-| Short greedy decode | 91.42 → 105.69 | 47.52 → 51.14 | 95.35 → 109.96 |
-| Decode after adding ~1K to 32K | 90.10 → 102.40 | 52.00 → 54.20 | 120.20 → 119.30 |
+| Decode with reasoning | 109.26 → 115.22 | 52.03 → 54.70 | 124.88 → 135.53 |
+| Short greedy decode | 102.68 → 111.00 | 52.64 → 54.64 | 112.11 → 122.92 |
+| Fresh 4K TTFT (s) | 3.969 → 3.157 | 3.969 → 3.293 | 4.070 → 3.350 |
+| Fresh 32K prefill | 4,310.0 → 4,767.5 | 4,247.0 → 4,753.7 | 3,973.2 → 4,426.0 |
+| Fresh 32K TTFT (s) | 7.684 → 6.946 | 7.801 → 6.961 | 8.330 → 7.473 |
+| Decode after adding ~1K to 32K | 104.14 → 114.15 | 50.68 → 50.73 | 134.07 → 147.82 |
+| Time to complete the 32K follow-up (s) | 5.534 → 5.370 | 7.593 → 7.638 | 5.183 → 5.029 |
+| Total for 15 requests (s) | 79.73 → 69.61 | 120.38 → 110.78 | 74.55 → 64.67 |
 
-- For **decode with reasoning** (3 × 512 tokens, high effort, temperature 1.0, `top_p` 0.95) and **short greedy decode** (6 × 256 tokens, no reasoning, temperature 0), we divided total output tokens by total generation time for each set. In fast mode, median TTFT for short greedy replies rose by about 10 ms.
-- **Prefill** measures input processing. The fresh request read 32,768 tokens with no reuse and generated 128. TTFT runs from request submission to the first nonempty text. The greedy reply after the append was 256 tokens long. In default mode, decode slowed slightly and v5 reused one extra token. Reuse matched in fast and exact.
+- **Decode with reasoning** uses three 512-token outputs with high effort, temperature 1.0 and `top_p` 0.95. **Short greedy decode** uses six 256-token replies at temperature 0 with reasoning off. For each group we divided total output tokens by total generation time before taking the median across runs.
+- **Fresh prompts** share no cached prefix. Each of the five sizes from 96 to 32,768 tokens generates 128 tokens. At 4,096 tokens the first response arrived **17.0–20.5% sooner** across the three modes.
+- **The 32K follow-up** includes the preceding answer, adds about 1K tokens and generates 256 tokens. Default finished sooner in two of three runs. In exact, completion took 12–67 ms longer in all three. In fast, median TTFT rose from 3.061 to 3.127 s even though the reply finished sooner overall.
 
-In a separate prefill test, the Opt v5 release in fast mode processed **96,092 uncached tokens at 4,016.9 tok/s** with a one-token reply.
+Both versions generated 11,904 tokens per run. Across all modes, the 36 requests without reasoning took 194.61 → 176.60 s and the nine with reasoning took 81.20 → 68.01 s. Startup is separate. With converted weights cached, median time to readiness fell from 25.01 to 20.01 s across 24 launches per version. The readiness check polls about once a second.
 
-### Loading and extending long conversations (Opt v4 → v5)
+### Loading and extending long conversations
 
-With 96K of history, **the first response started about eight seconds sooner** in fast and exact. The three follow-ups that reused the history took **3.75 s less in fast** and **3.22 s less in exact**.
+These tests use the same saved follow-up inputs on both versions. At 32K the initial reply is one token and the next is 512. At 192K the replies are 128 and 1,024 tokens. Both conversations add 1,024 input tokens. At 96K the three follow-ups above generate 1,024, 128 and 7 tokens.
 
-We compared Opt v4 with **the build just before the Opt v5 release**. The release added recovery after a failed prefetch.
-
-| 96K conversation | fast (v4 → v5) | exact (v4 → v5) |
-|---|---:|---:|
-| Initial prefill (98,304 in, 128 out, tok/s) | 2,904 → 3,791 | 2,901 → 3,764 |
-| Initial TTFT | 34.01 s → 26.09 s | 34.05 s → 26.27 s |
-| Decode after a 1K append (1,024 out, tok/s) | 132.9 → 162.6 | 59.6 → 64.1 |
-| Total API time for three follow-ups | 23.41 s → 19.66 s (16.02% less time) | 34.42 s → 31.21 s (9.34% less time) |
-
-Each long-context result averages two pairs run in opposite version order. Both versions used adaptive DSpark cost learning, temperature 0 and seed 42 with reasoning off. Input, reuse and output lengths matched. **Decode here excludes the first token.**
-
-After the 96K read, we added 1,024 tokens, then 6,144 (128 out), then a 35-token check (7 out). API time runs from submission to stream completion, excluding startup and pauses. Both orders showed overall savings, but two pairs cannot establish typical variation. Percentages use unrounded means.
-
-On the 6K append, fast cut API time from 10.768 to 8.756 s as decode rose from 71.33 to 86.77 tok/s. In exact mode, API time fell from 12.321 to 10.626 s, mostly because the first token arrived sooner. The decode rate rose from 34.60 to 35.73 tok/s. On the short check, exact TTFT **increased by 19.1 ms** on average.
-
-For **32K and 192K**, we timed the initial request and a single 1,024-token append. The two replies contained 1 and 512 tokens at 32K, and 128 and 1,024 at 192K. Compare versions within each row.
-
-| History | Mode | Initial API time (v4 → v5) | 1K append (v4 → v5) | Append time saved |
+| Conversation | Mode | API time v6 | API time v7 | Time saved |
 |---|---|---:|---:|---:|
-| 32K | fast | 16.97 s → 14.22 s | 8.31 s → 7.18 s | 13.59% |
-| 32K | exact | 16.68 s → 14.22 s | 13.43 s → 12.44 s | 7.39% |
-| 192K | fast | 65.91 s → 49.87 s | 12.05 s → 10.25 s | 14.94% |
-| 192K | exact | 68.81 s → 52.07 s | 21.78 s → 19.70 s | 9.51% |
+| 32K | fast | 15.254 s | 14.459 s | 5.21% |
+| 32K | exact | 20.891 s | 19.309 s | 7.57% |
+| 96K | fast | 37.692 s | 34.757 s | 7.79% |
+| 96K | exact | 50.966 s | 48.168 s | 5.49% |
+| 192K | fast | 45.719 s | 43.533 s | 4.78% |
+| 192K | exact | 56.815 s | 54.267 s | 4.48% |
+| 522,240 → 524,224 | fast | 132.066 s | 95.373 s | 27.78% |
+
+For each conversation, we added the request times within each run and took the median of the three totals. At 96K, adding 6,144 tokens cut TTFT from **5.364 to 4.146 s in fast** and **5.362 to 4.411 s in exact**. At 192K, the exact follow-up alone took 18.578 s in both versions to three decimal places. Most of the gain came from loading the prompt.
+
+Near the 524,288-token limit, fast processed 522,240 new tokens, then reused them and added 1,984. Initial TTFT fell from **126.39 to 90.93 s**. Each version passed all 12 short-answer checks across the 96K and near-limit tests.
+
+We ran each scenario three times per version, alternating which version went first across scenarios. Each scenario had one version first twice and the other first once. Of 189 matched requests, 175 finished sooner and 14 took longer. Output lengths matched in every pair. The text can vary even between runs of the same version, so we check correctness separately.
 
 ## 2. Choosing between fast and exact
 
@@ -84,48 +78,46 @@ A positive bias makes transfers less frequent by changing expert selection. Exac
 
 ### Fixed-input accuracy
 
-In a fixed CLI comparison with DSpark disabled, the v6 engine matched v5 byte for byte on all 3,476 rows of full-vocabulary FP32 logits within each mode. On 3,475 scored positions, PPL was **2.632181 in fast** and **2.612507 in exact**. Fast and exact agreed on the top token at 3,256 positions (93.70%). With live DSpark and long histories, draft lengths and outputs can vary.
+With DSpark disabled, **all 3,476 rows of full-vocabulary FP32 logits matched byte for byte** between Opt v6 and v7 in each routing mode. We scored next-token predictions at 3,475 positions in the [mixed public corpus](benchmarks/scripts/ppl_corpus/eval_mixed.i32). See the [PPL/KL guide](docs/ppl-kl.md) for the CLI settings and reference digests.
 
-In separate fast tests with extra RAM enabled and the same experts stored across two mirror files, all five coding tasks passed (32/32 tests). All five English and Japanese maintenance tasks passed after one required a second edit. These small samples complement the historical benchmarks below.
+| Mode | PPL (v6 → v7) | Mean KL (v6 ‖ v7) | Top-1 agreement | Correct next tokens per version |
+|---|---:|---:|---:|---:|
+| fast | 2.632181 → 2.632181 | 0 | 100% | 2,626 / 3,475 |
+| exact | 2.612507 → 2.612507 | 0 | 100% | 2,627 / 3,475 |
+| default | 2.776391 → 2.776391 | 0 | 100% | 2,591 / 3,475 |
 
-On the [mixed public corpus](benchmarks/scripts/ppl_corpus/eval_mixed.i32), fast PPL was **0.75% higher than exact** in both versions across 3,475 scored positions. Within each mode, all 3,476 full-vocabulary rows of FP32 logits matched byte for byte between Opt v4 and the Opt v5 release.
+Lower PPL means the model assigned more probability to the actual continuation on average. Top-1 agreement means both versions preferred the same token, which can still be wrong. Comparing modes within a version, fast and exact agreed at 3,256 positions (93.70%). Fast PPL was 0.75% higher than exact.
 
-| Mode | PPL (v4 → v5) | Mean KL(v4 ‖ v5) | Top-1 agreement |
-|---|---:|---:|---:|
-| fast | 2.632181 → 2.632181 | 0 | 100% |
-| exact | 2.612507 → 2.612507 | 0 | 100% |
-
-Lower PPL means the model assigned more probability to the actual continuation on average. Top-1 agreement here means both versions preferred the same next token. They can agree on an incorrect answer. See the [PPL/KL guide](docs/ppl-kl.md) for the CLI settings, reference digests and scoring range.
+With the server in fast mode, the first prediction also matched across the full vocabulary at 22 points covering short prompts, a 96K conversation and inputs near the context limit. Eight additional prompts, including two different 4,096-token inputs, matched as well.
 
 ### What changes with a long conversation?
 
-We used the same pre-release Opt v5 build as in the long conversation tests. We reused 112,675 cached tokens and appended a separate 6,143-token input. The sample covered 64 positions each in English, Japanese, Rust, Python and C++.
+With DSpark active, we reused 112,675 tokens after six turns and appended a fixed 6,143-token input. We scored the same 64 positions each in English, Japanese, Rust, Python and C++ twice. The table compares saved v6 results with v7 under the same settings.
 
-| Mode | PPL (v4 → v5) | Mean KL(v4 ‖ v5) | Top-1 agreement | Correct next tokens (v4 → v5) |
+| Mode and run | PPL (v6 → v7) | Mean KL (v6 ‖ v7) | Top-1 agreement | Correct next tokens (v6 → v7) |
 |---|---:|---:|---:|---:|
-| fast | 4.2474 → 4.2766 (+0.69%) | 0.003861 | 312/320 | 220 → 221 |
-| exact | 4.2346 → 4.2072 (−0.65%) | 0.004005 | 312/320 | 220 → 221 |
+| fast, run 1 | 4.21216 → 4.23683 | 0.003932 | 311 / 320 | 222 → 221 |
+| fast, run 2 | 4.25769 → 4.24437 | 0.004105 | 312 / 320 | 220 → 221 |
+| exact, run 1 | 4.24920 → 4.22312 | 0.003509 | 311 / 320 | 219 → 222 |
+| exact, run 2 | 4.26474 → 4.24902 | 0.004033 | 315 / 320 | 221 → 219 |
 
-Fast PPL rose in all five domains. Exact improved overall but also rose in English. Neither mode had a byte-identical full row in this sample. Cache capacity and generated text varied, so these data cannot isolate a single cause. Matching the fixed corpus does not guarantee identical free-form answers in a running conversation.
+Fast PPL rose 0.59% in the first run and fell 0.31% in the second. Repeating the same version also changed the predictions. Top-1 agreement between repeats ranged from 309 to 313 of 320 positions. No position matched across the entire vocabulary after this history, even between repeats. These small samples do not establish a general quality advantage.
 
 ### Code generation and maintenance
 
-In the [standard coding benchmark](benchmarks/scripts/eval_quality_ab.py), fast passed **6/6 tasks and 39/39 unit tests** in both Opt v4 and the Opt v5 release. These tasks differ from the three prompts used to time reasoning.
+In fast mode, both versions passed **6/6 [standard coding tasks](benchmarks/scripts/eval_quality_ab.py) and 39/39 unit tests**. These are separate from the prompts used to time reasoning. We also tested five maintenance tasks in English and Japanese with initial inputs ranging from 32,768 to 196,608 tokens. Each required finding a change request, reading the file, making an edit and submitting the result.
 
-The table shows **a separate run** with saved Opt v4 answers and answers from the pre-release Opt v5 build. We scored 13 tasks once per mode and version. Maintenance required finding, reading, editing and submitting code. The six coding tasks have their own unit tests.
-
-| Outcome | fast (v4 → v5) | exact (v4 → v5) |
+| Task | Opt v6 | Opt v7 |
 |---|---:|---:|
-| Maintenance completed at 32K, 96K and 192K | 3/3 → 3/3 | 3/3 → 3/3 |
-| Coding tasks passed | 5/6 → 6/6 | 6/6 → 5/6 |
-| Coding unit tests passed | 32/39 → 39/39 | 39/39 → 36/39 |
-| Range function checks passed | 532/532 → 532/532 | 532/532 → 532/532 |
-| Japanese long-form responses meeting the stability criteria | 0/3 → 0/3 | 0/3 → 0/3 |
+| Maintenance tasks passed | 5/5 | 5/5 |
+| Maintenance time including retries | 140.77 s | 127.77 s |
+| Five coding tasks (32 tests) | 177.92 s | 141.97 s |
+| Regular expression engine (7 tests, separate launch) | 49.95 s | 44.21 s |
+| Updated requirements in a 96K conversation | 11/12 | 12/12 |
 
-- **Fast** gained a pass on the Thompson NFA regular expression engine. On the 96K maintenance task, a visible test caught a calculation error and a second edit was needed.
-- **Exact** unpacked two eviction values into three variables in an LRU cache with expiry and byte limits. It passed 4/7 tests. Its bounded queue fix passed all six tests despite repeated reasoning.
+Both versions needed a second edit on the 96K retry-delay task. The five coding answers used 21,294 → 18,044 tokens including reasoning. The interval scheduling and LRU cache tasks took longer in v7. Each task ran once per version, using saved v6 answers. The last row counts three questions in fast and exact, repeated twice. The one failed response was a fee function in the second exact run on v6.
 
-Some Japanese responses hit the output limit. Use tests to decide whether to accept a code change. The sample is too small to estimate how often either mode makes errors or repeats itself.
+In separate fast checks, both versions passed eight conversation, JSON, tool and reasoning checks, four image and follow-up checks, and a retry after disconnecting during a 192K prompt. Both returned HTTP 400 for `structured_outputs.choice` because the server does not support GBNF grammars.
 
 ## 3. Hardware and memory
 
@@ -142,11 +134,11 @@ The supplied [launcher](configs/engine.sh.example) targets a single-GPU Linux ho
 
 **Optional RAM retention.** To keep frequently reread expert data in RAM, add `"STRATA_SEED_HOST_MIB": "3584"` to the profile’s `env` and restart. This uses up to 3.5 GiB within the existing limit. The engine skips allocation if host or cgroup headroom is low. Leave the setting out to preserve headroom for vision.
 
-**Separate tests with `STRATA_SEED_HOST_MIB=3584`.** With the same experts split across two mirror files, fast reached 4,084.5 / 5,432.7 / 5,730.9 tok/s at 32K / 96K / 192K, and exact reached 5,576.3 tok/s at 96K. The 96K fast figure is the median of three runs. The memory guard skipped extra retention in one of them. Each other figure is from one run. The different mirror layout also affects this comparison.
+**Prefill with the standard configuration.** Opt v7 used one mirror, no extra RAM retention and 128 output tokens per initial request. Fast reached 4,767.5 tok/s at 32K in the standard benchmark and 5,710.3 / 6,165.5 tok/s at 96K / 192K in the long-context tests. Exact reached 5,713.1 tok/s at 96K. These medians of three runs exclude earlier tests with two mirror files. They do not measure the effect of enabling extra RAM retention.
 
-**Check memory headroom before launching.** The engine’s systemd scope peaked at 86.85 GiB in the v6 standard 96K session above. In Opt v5, free VRAM dipped to 824 MiB in the 96K release tests and 708 MiB during the series that included the standard benchmarks. The v5 scope peaked at 87.975 GiB in the release tests. `MemoryMax=89G` and `MemorySwapMax=0` apply to the entire scope. Leave room for other applications. Sampling can miss shorter dips.
+**Check memory headroom before launching.** In the standard and long-context tests, peak engine scope usage was 86.08 → 85.93 GiB and the lowest observed free VRAM was 702 → 638 MiB (v6 → v7). In the separate five-task coding test, free VRAM dipped to 294 MiB in v6 and 302 MiB in v7. With `MemoryMax=89G` and `MemorySwapMax=0`, neither version ran out of memory. Leave room for other applications. Sampling can miss shorter dips.
 
-The profile starts with a 1.0 GiB VRAM margin and reserves 0.85 GiB for cache regrowth. Those settings guide placement and cannot guarantee that much free memory throughout a conversation. The measurements cover text requests on this hardware. They do not establish image quality or performance on other GPUs.
+The profile starts with a 1.0 GiB VRAM margin and reserves 0.85 GiB for cache regrowth. Those settings guide placement and cannot guarantee that much free memory throughout a conversation. The speed measurements cover text requests on this hardware. They do not establish image quality or performance on other GPUs.
 
 ### How the three memory tiers work
 
@@ -162,7 +154,7 @@ The [engine settings](configs/engine.sh.example) use 16 readers and 32 parts in 
 
 ## 4. What the patches do
 
-The [patch script](patches/apply-patches.sh) applies twelve Xolotl patches and the [cumulative llama.cpp patch](patches/llama.cpp-6050b467-full.patch) for ggml and CUDA. The [manifest](patches/llama.cpp-manifest.txt) lists the llama.cpp base and checksums.
+The [patch script](patches/apply-patches.sh) applies 16 Xolotl patches and the [cumulative llama.cpp patch](patches/llama.cpp-6050b467-full.patch) for ggml and CUDA. Patches 0001–0012 are unchanged from v6. Patches 0013–0016 contain the v7 changes to Xolotl. The [manifest](patches/llama.cpp-manifest.txt) lists the llama.cpp base and checksums.
 
 | [Patch](patches/) | Area | Function and relevant settings |
 |---|---|---|
@@ -178,6 +170,10 @@ The [patch script](patches/apply-patches.sh) applies twelve Xolotl patches and t
 | 0010 | Prefill | Batches quantized expert work and streamlines dense and Engram operations. |
 | 0011 | DSpark | Caches the converted draft weights locally and checks memory headroom. |
 | 0012 | Expert transfers | Reuses GPU data across prompt stages and overlaps cache refills with file reads. Includes optional host retention. |
+| 0013 | Prefill | Shares inputs across quantized expert operations, streamlines dense computation and transfers Engram data in packed IQ4 form. |
+| 0014 | Expert transfers | Reads from NVMe in parallel and reuses evicted weights to refill the GPU cache as space becomes available. |
+| 0015 | DSpark | Loads draft weights alongside other startup work and speeds up sampling. |
+| 0016 | Decode | Reuses verified conversation history and adjusts draft length to the cost of drafting and verification. |
 
 ### How DSpark chooses a draft length
 
@@ -199,7 +195,7 @@ In FP32, verifying one row or a batch of two to six rows can change the order of
 
 ## 5. Benchmarks for choosing a configuration
 
-The following measurements through Opt v4 help separate the effects of cache reuse, routing and model choice. The [earlier standard benchmarks](#previous-standard-benchmarks) compare Opt v4 and Opt v5.
+The following measurements through Opt v4 help separate the effects of cache reuse, routing and model choice. The [standard benchmarks](#standard-benchmarks) compare Opt v6 and Opt v7.
 
 ### Should you keep a long conversation open?
 
@@ -245,7 +241,7 @@ The [Opt v4 model comparison](benchmarks/results/ppl_kl_3way.json) held routing 
 | ISTA-DASLab GSQ-RCO IQ2_XXS | 2.6021 | Reference | Reference |
 | ISTA with FP32 Uncensored LoRA at 1.0 | 2.6125 | 0.00640 | 97.41% |
 
-Use the last row’s configuration to compare your results with the Opt v5 and v6 measurements. For a base-model comparison, use the [profile without LoRA](configs/config-ista-1214-vision.example.json) and keep the routing mode fixed. The supplied rank data and blobs are specific to the target model. Rebuild blobs from the weights you plan to serve.
+Use the last row’s configuration to compare your results with the Opt v6 and v7 measurements. For a base-model comparison, use the [profile without LoRA](configs/config-ista-1214-vision.example.json) and keep the routing mode fixed. The supplied rank data and blobs are specific to the target model. Rebuild blobs from the weights you plan to serve.
 
 ## 6. Quickstart and reproduction
 
@@ -280,6 +276,8 @@ Use the [same builder](configs/build-rtx5090.sh) for rebuilds. A CMake warning a
 Supply the five ISTA-DASLab GSQ-RCO IQ2_XXS shards, IQ4_NL Engram, DSpark, Uncensored LoRA and standby BF16 vision projector separately. Use the filenames in the [example profile](configs/config-ista-1214-vision-lora.example.json). The measurements used LoRA scale 1.0 and text requests with vision on standby.
 
 Replace the model directory and both output paths with absolute paths. Use existing writable directories on separate drives with space for 135 GiB on Primary and 79 GiB on the mirror drive. Allow another 1.95 GiB under `Xolotl/local/dspark-cache` and about 242 GiB for the listed model files. Leave room for the build and other caches. The launcher creates the private DSpark cache on first use and reuses matching tensors on later starts. It contains model weights and must stay local.
+
+**If you have verified standard v6 blobs for the same model and ranking**, replace both output options below with `--skip-blobs` to install only the rank and DSpark counts. Point the profile at the existing Primary and mirror. This option also skips blob verification.
 
 **Opt v5 users must regenerate the mirror.** Pass the existing matching Primary path and an unused mirror path. The helper checks the Primary or creates it if missing. It uses the [bundled rank](artifacts/README.md) to build one 78.15 GiB mirror directly, verifies both indexes and compares each blob with the GGUF. Raising the old byte cap alone selects different experts. The old mirror remains untouched. If you keep it, allow space for both files.
 
@@ -351,7 +349,7 @@ python3 benchmarks/scripts/bench_3modes_perf.py --summary benchmarks/results/per
 python3 benchmarks/scripts/tokenize_ppl_corpus.py --tokenizer-dir ./Xolotl/local/tokenizer --verify
 ```
 
-Use [the PPL/KL guide](docs/ppl-kl.md) for both workflows. `print-cmds` previews generic commands. To reproduce the published settings, stop the server, follow the fixed-corpus procedure and compare each digest against the same mode. See [routing data formats and regeneration](artifacts/README.md) for the rank and DSpark counts.
+Use [the PPL/KL guide](docs/ppl-kl.md) for both workflows. `print-cmds` previews generic commands. To reproduce the published settings, stop the server, follow the fixed-corpus procedure and compare the default, fast and exact digests with the reference for each mode. See [routing data formats and regeneration](artifacts/README.md) for the rank and DSpark counts.
 
 ## 7. License and credits
 

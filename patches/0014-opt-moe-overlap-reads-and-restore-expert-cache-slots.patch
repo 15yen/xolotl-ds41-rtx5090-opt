@@ -1,0 +1,938 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xolotl-opt <xolotl-opt@localhost>
+Date: Wed, 30 Dec 2026 14:06:46 +0900
+Subject: [PATCH 14/16] opt(moe): overlap reads and restore expert cache slots
+
+---
+ tools/v41/engine/ds41_generate.cpp |  51 ++++-
+ tools/v41/engine/ds41_moe.cpp      | 385 ++++++++++++++++++++++++++++++-------
+ tools/v41/engine/ds41_moe.hpp      |  20 ++
+ 3 files changed, 380 insertions(+), 76 deletions(-)
+
+diff --git a/tools/v41/engine/ds41_generate.cpp b/tools/v41/engine/ds41_generate.cpp
+index f26aaef45..f5cda3234 100644
+--- a/tools/v41/engine/ds41_generate.cpp
++++ b/tools/v41/engine/ds41_generate.cpp
+@@ -984,10 +984,20 @@ int main(int argc, char ** argv) {
+     // applies, unless --bias-prompt measures them (the prompt's file tier is prefetched; a penalty there buys nothing)
+     bool bias_now = a.bias_prompt > 0 || !defer_vram;
+     bool bias_set = false;   // a nonzero bias is in the dense half now (--serve turns it off again for the next prompt)
++    std::vector<float> local_bias;
+     auto apply_bias = [&]() {
+         const bool want = n_pruned > 0 || (bias_now && (a.route_bias != 0.0f || a.route_bias_file != 0.0f || a.route_bias_remote != 0.0f));
+         if (!want && !bias_set) return;
+         bias_set = want;
++        // Rebuild from the live table every time, even if the policy did
++        // not change. The finished pass may have promoted or demoted experts.
++        if (bias_now && !mc.cpu_only && !remote_bias && proxy_res.empty() && pruned.empty() &&
++            a.route_bias != 0.0f && a.route_bias_file != 0.0f && a.route_bias_remote == 0.0f &&
++            pipe.n_stages() == 1 && TG.n_layers == 40 && TG.n_experts == 384) {
++            local_bias.resize((size_t) (TG.n_layers * TG.n_experts));
++            if (pipe.tier(0).local_biases(local_bias.data(), TG.n_layers, TG.n_experts, a.route_bias, a.route_bias_file) &&
++                pipe.dense(0).set_route_biases(local_bias.data(), TG.n_layers, TG.n_experts)) return;
++        }
+         std::vector<float> rb((size_t) TG.n_experts);
+         for (int64_t l = 0; l < TG.n_layers; ++l) {
+             for (int64_t e = 0; e < TG.n_experts; ++e)
+@@ -3954,6 +3964,14 @@ int main(int argc, char ** argv) {
+             // smaller than PB, fitting it leaves exactly one batch and no
+             // enc-skip boundary adjustment. Longer prompts still require PB.
+             const int retain_width = std::min(dh, PB);
++            // Traces on 5120 x 2304: with a hidden prefix and the shared
++            // MMQ buffers the wide tier needs 0.12 MiB per column. Retain
++            // the graph bound and margin, including at longer contexts.
++            auto wide_line = [&](double saved) {
++                return (saved > 0 && hidden.owner && hidden.owner->retained_bytes() > 0 && retain_width >= 16384 &&
++                        n_embd == 5120 && G.n_ff == 2304 && SB == 512 && top_k == 6
++                        ? 0.40 : 0.44) - saved;
++            };
+             // The simulated credit only selects how many segments to release.
+             // Both production width decisions use fresh physical free bytes.
+             auto fit_hidden = [&](size_t& free_b, auto&& fits, auto&& query, const char* why) {
+@@ -3971,6 +3989,7 @@ int main(int argc, char ** argv) {
+                 }
+             };
+             bool kept = false;
++            double short_credit = 0;
+             if (Ds41MoeTier::keep_cache_mode() && !by_step && dh >= 2 && !(defer_vram && cache_open))
+                 std::fprintf(stderr, "serve: keep-cache: not applicable (deferred VRAM %d, cache open %d)\n", (int) defer_vram,
+                              (int) cache_open);
+@@ -3979,8 +3998,12 @@ int main(int argc, char ** argv) {
+                 if (Ds41MoeTier::keep_cache_mode() && dh <= keep_max && !mc.cpu_only) {
+                     // STRATA_SERVE_KEEP_SHORT_MIB (diagnostic): borrow that much less, to exercise the top-up below
+                     static const double keep_short = std::getenv("STRATA_SERVE_KEEP_SHORT_MIB") ? std::atof(std::getenv("STRATA_SERVE_KEEP_SHORT_MIB")) : 0.0;
++                    // Only claim the same bytes the device halves give
++                    // back, and only in one short, unsplit wide call.
++                    if (share_columns && NS == 0 && dh <= SB && dh <= PB)
++                        short_credit = (double) tier.short_stage_bytes_saved(dh);
+                     const double need = (4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) std::min(dh, PB)) +
+-                                        a.vram_margin_gib * 1073741824.0 - keep_short * 1048576.0;
++                                        a.vram_margin_gib * 1073741824.0 - keep_short * 1048576.0 - short_credit;
+                     // STRATA_SERVE_KEEP_FIXED=1 (opt-in): the borrow follows from the batch alone - the width's need below
+                     // (both terms + one segment) less the margin, plus STRATA_SERVE_KEEP_PAD_GIB (default 1.5) for what
+                     // the decode's own buffers took of the margin since the seed (0.5-1.3 GiB on GSQ, 2026-10-28).  Sized
+@@ -3992,7 +4015,7 @@ int main(int argc, char ** argv) {
+                     double give = 0.0;
+                     if (keep_fixed) {
+                         const double g_need = pb_graph ? (double) dense.span_graph_bytes(total, SB) : 0.0;
+-                        give = 64.0 * 1048576.0 + keep_pad * 1073741824.0 +
++                        give = 64.0 * 1048576.0 + keep_pad * 1073741824.0 - short_credit +
+                                std::max(4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) dh,
+                                         2.5 * 1073741824.0 + 0.78 * 1048576.0 * (double) dh + g_need);
+                     }
+@@ -4031,9 +4054,11 @@ int main(int argc, char ** argv) {
+ #if defined(DS41_HAVE_DSPARK) && defined(STRATA_ENABLE_CUDA) && defined(__linux__)
+                     static const int64_t retain_mib = []() -> int64_t {
+                         const char* p = std::getenv("STRATA_SERVE_RETAIN_MIB");
+-                        // The actual retained extent follows physical free VRAM.
+-                        // Optional cap in MiB. Zero disables retention completely.
+-                        return p ? std::max<int64_t>(0, std::min<int64_t>(3072, std::atoll(p))) : 3072;
++                        // A partial-width batch can fit much more of the unbacked
++                        // head. release_for_batch caps at that head, and fit_hidden
++                        // gives back segments before either width decision.
++                        constexpr int64_t cap = 16 * 1024;
++                        return p ? std::clamp<int64_t>(std::atoll(p), 0, cap) : cap;
+                     }();
+                     const char* dsp_device = std::getenv("STRATA_DSPARK_DEVICE");
+                     if (retain_mib > 0 && wide && pb_graph && dh > keep_max && retain_width > SB &&
+@@ -4074,8 +4099,10 @@ int main(int argc, char ** argv) {
+                         // 0.38 MiB with a 4.3 GiB graph term, not 0.95 / 0.78 + 2.5 (that made every wide batch >= ~5.5K
+                         // columns evict and pay the 2.3-3.3 s reload in its TTFT)
+                         const bool wc = wide;
+-                        const double mib_line = wc ? 0.44 : 0.95, mib_g = wc ? 0.38 : 0.78, gib_g = wc ? 4.3 : 2.5;
++                        const double saved = hidden.owner && share_columns ? std::min(0.10, dense.batch_column_saving(retain_width) / 1048576.0) : 0;
++                        const double mib_g = wc ? 0.38 - saved : 0.78, gib_g = wc ? 4.3 : 2.5;
+                         auto fit_at = [&](double fb) -> int64_t {
++                            const double mib_line = wc ? wide_line(saved) : 0.95;
+                             const double room = fb - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
+                             const double room_g = fb - a.vram_margin_gib * 1073741824.0 - gib_g * 1073741824.0 - g_need;
+                             return std::max<int64_t>(1, std::min<int64_t>(PB, std::min<int64_t>((int64_t) (room / (mib_line * 1048576.0)),
+@@ -4304,10 +4331,14 @@ int main(int argc, char ** argv) {
+                 // a column, so the graph term's fixed part is the line's 4.3 here, not 2.5.  A kept cache's batch keeps
+                 // the calibrated constants.
+                 const bool wide_cols = wide && !kept;
+-                const double mib_line = wide_cols ? 0.44 : 0.95, mib_g = wide_cols ? 0.38 : 0.78, gib_g = wide_cols ? 4.3 : 2.5;
++                // Same per-column credit as the earlier DSpark width decision.
++                const double saved = hidden.owner && share_columns ? std::min(0.10, dense.batch_column_saving(retain_width) / 1048576.0) : 0;
++                const double mib_g = wide_cols ? 0.38 - saved : 0.78, gib_g = wide_cols ? 4.3 : 2.5;
+                 auto fit_cap = [&](size_t fb) {
+-                    room = (double) fb - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
+-                    const double room_g = (double) fb - a.vram_margin_gib * 1073741824.0 - gib_g * 1073741824.0 - g_need;
++                    const double mib_line = wide_cols ? wide_line(saved) : 0.95;
++                    const double available = (double) fb + (kept ? short_credit : 0.0);
++                    room = available - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
++                    const double room_g = available - a.vram_margin_gib * 1073741824.0 - gib_g * 1073741824.0 - g_need;
+                     fit_line = (int) std::max<int64_t>(2, (int64_t) (room / (mib_line * 1048576.0)));
+                     fit_g = pb_graph ? (int) std::max<int64_t>(2, (int64_t) (room_g / (mib_g * 1048576.0))) : fit_line;
+                     return std::min(PB, std::max(SB, std::min(fit_line, fit_g)));
+@@ -4323,7 +4354,7 @@ int main(int argc, char ** argv) {
+                 // with the desktop and the driver's own frees (2026-10-27: a 1421-token turn split 1143 + 278 and paid a
+                 // second sweep of the expert tier, +4.1 s).  Borrow the rest once - both terms here, + one segment.
+                 if (kept && pb_cap < dh && pb_cap < PB) {
+-                    const double need2 = a.vram_margin_gib * 1073741824.0 + 64.0 * 1048576.0 +
++                    const double need2 = a.vram_margin_gib * 1073741824.0 + 64.0 * 1048576.0 - short_credit +
+                                          std::max(4.3 * 1073741824.0 + 0.95 * 1048576.0 * (double) dh,
+                                                   2.5 * 1073741824.0 + 0.78 * 1048576.0 * (double) dh + g_need);
+                     int64_t more = 0;
+diff --git a/tools/v41/engine/ds41_moe.cpp b/tools/v41/engine/ds41_moe.cpp
+index 70254f52a..c7806bfe5 100644
+--- a/tools/v41/engine/ds41_moe.cpp
++++ b/tools/v41/engine/ds41_moe.cpp
+@@ -967,6 +967,7 @@ struct Gpu {
+     /// 3, 0 = off) caps the region; freed by release_chunk (the deferred VRAM seed wants the memory).
+     void* p_buf = nullptr;
+     size_t p_cap = 0;
++    int64_t p_limit = 0;   ///< nonzero: p_buf borrows c_parts after this many tokens
+     int p_layer = -1;
+     /// The layer an eager prestage WOULD have filled, when a narrow call skipped it (STRATA_PRESTAGE_MIN): exactly that
+     /// layer - no other - gets the lazy fill, so the set of region-served layers (and so every kernel) is production's.
+@@ -985,6 +986,12 @@ struct Gpu {
+     bool c_xq_ok = false;
+     size_t c_scratch_cap = 0;
+     uint8_t* c_bounce[2] = {};
++    // Immutable copies grow down from the top of the SECOND bounce half.
++    // The prompt still owns both halves in full. Mark any overlapping
++    // copies dead when reserving reader tickets, before publishing them.
++    struct SavedTail { std::array<int32_t, 3> id; int64_t offset; };
++    std::vector<SavedTail> saved_tail;
++    int64_t touched = 0;
+     /// layer read-ahead (STRATA_LAYER_RA, default on; layer_ra_start): a prompt layer's WHOLE file tier - every format
+     /// class - read into the bounce halves when the layer's first class pass starts, so the reads run back to back
+     /// while the class passes compute, instead of one short read burst per class pass.  `layer` = -1: off.
+@@ -1007,6 +1014,7 @@ struct Gpu {
+         static constexpr size_t pending = size_t(1) << (8 * sizeof(size_t) - 1);
+         std::atomic<size_t> limit{0};
+         bool bulk = false;  // owner only, chosen once before publishing the first IDs
++        bool small = false;
+         size_t first = 0, filled = 0;  // owner only, never read by the workers
+         int expected_n = 0, half = 0;
+         int64_t offset = 0;
+@@ -3793,12 +3801,32 @@ bool arena_fill_pipelined(Arena& ar, Gpu* warm, const Ds41BlobSource& blobs, con
+                 (void) madvise(base + cut[(size_t) c], (size_t) (cut[(size_t) c + 1] - cut[(size_t) c]), MADV_POPULATE_WRITE);
+             }
+         });
++    // The rank file can put all the mirrored records at the end.
++    // Interleave the two queues so both drives can participate from
++    // the start. Keep all slot offsets, per-piece completion counts
++    // and the reader's dynamic choice of source unchanged.
++    std::vector<int64_t> order;
++    const char* policy = std::getenv("STRATA_MIRROR_POLICY");
++    if (file && file->mirrored() && policy && std::atoi(policy) == 2 && n_fill > 1 && !n_pre) {
++        std::vector<int64_t> one, both;
++        for (int64_t i = 0; i < n; ++i) {
++            const auto& le = first[(size_t) i];
++            (file->arena_mirror(le.first, le.second) ? both : one).push_back(i);
++        }
++        if (!one.empty() && !both.empty()) {
++            order.reserve((size_t) n);
++            size_t a = 0, b = 0;
++            for (size_t i = 1; i <= (size_t) n; ++i)
++                order.push_back(i * both.size() / (size_t) n > b ? both[b++] : one[a++]);
++        }
++    }
+     std::atomic<int64_t> next{0};
+     for (int f = 0; f < n_fill; ++f)
+         rd.emplace_back([&]() {
+             for (;;) {
+-                const int64_t i = next.fetch_add(1);
+-                if (i >= n) break;
++                const int64_t job = next.fetch_add(1);
++                if (job >= n) break;
++                const int64_t i = order.empty() ? job : order[(size_t) job];
+                 const auto& le = first[(size_t) i];
+                 uint8_t* const dst = base + (size_t) ar.off[(size_t) i];
+                 const size_t cap = (size_t)(ar.off[(size_t) i + 1] - ar.off[(size_t) i]);
+@@ -4228,13 +4256,38 @@ static bool seed_waves_available(const Ds41MoeImpl& im) {
+            im.blob > 0 && gp.c_bhalf >= ((im.blob + 4095) & ~(int64_t) 4095);
+ }
+ 
++struct ArenaFill { int32_t slot; const uint8_t* src; int64_t bytes; };
++
++// Keep the first half reusable even if the pending RAM copies alone
++// would fill stream 0 for longer than both halves take to read. Split
++// those copies at existing wave releases. Only the owner queues DMAs.
++static bool queue_arena_group(strata::core::ExpertCache& cache, const std::vector<ArenaFill>& jobs,
++                              size_t& next, size_t files, size_t groups, std::string& err) {
++    const size_t left = jobs.size() - next;
++    const size_t take = jobs.size() > files ? left / groups + (left % groups != 0) : left;
++    const size_t end = next + take;
++    for (; next < end; ++next) {
++        const auto& job = jobs[next];
++        if (!cache.fill_slot_queued(job.slot, job.src, err, job.bytes)) return false;
++    }
++    return true;
++}
++
+ template<class QueueArena>
+ static bool seed_file_waves(Ds41MoeImpl& im, const std::vector<std::array<int64_t, 3>>& jobs,
+-                            std::string& err, const QueueArena& queue_arena, size_t threads = 8) {
++                            std::string& err, const QueueArena& queue_arena, size_t threads = 8, bool first_only = false) {
+     Gpu& gp = *im.gpu;
+     const size_t stride = ((size_t) im.blob + 4095) & ~(size_t) 4095;
+-    const size_t half = (size_t) gp.c_bhalf / stride;
+-    auto slot = [&](size_t q) { return gp.c_bounce[(q / half) & 1] + q % half * stride; };
++    // If regrow is still uploading saved bytes, split the first half
++    // into two smaller waves. No worker may write into the second half.
++    gp.saved_tail.clear();
++    if (first_only && (size_t) gp.c_bhalf / stride < 2) {
++        if (cudaStreamSynchronize((cudaStream_t) 0) != cudaSuccess) { err = "seed: tail upload failed"; return false; }
++        first_only = false;
++    }
++    const size_t half = (size_t) gp.c_bhalf / stride / (first_only ? 2 : 1);
++    uint8_t* halves[] = {gp.c_bounce[0], first_only ? gp.c_bounce[0] + half * stride : gp.c_bounce[1]};
++    auto slot = [&](size_t q) { return halves[(q / half) & 1] + q % half * stride; };
+     std::vector<std::atomic<bool>> done(jobs.size());
+     for (auto& d : done) d.store(false, std::memory_order_relaxed);
+     constexpr size_t stop = (size_t) -1;
+@@ -4506,7 +4559,6 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
+             return false;
+         }
+         std::vector<std::array<int64_t, 3>> fjobs;   // slot, layer, expert
+-        struct ArenaFill { int32_t slot; const uint8_t* src; int64_t bytes; };
+         std::vector<ArenaFill> arena_jobs;
+         bool waves = false, arena_failed = false;
+         const double tsb = now_ms();
+@@ -4559,25 +4611,10 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
+             // All admissions are complete. This callback runs synchronously
+             // on the owner. Readers never touch the cache or the arena.
+             seed_guard.pending = true;
+-            // A RAM-heavy refill can occupy stream 0 longer than it takes the
+-            // readers to fill both halves. Spread only its pending RAM work
+-            // over the existing release points, so they can reuse half 0 sooner.
+-            // Slots are disjoint; admissions, each source's order and the final
+-            // drain before publication are unchanged. No additional fence.
+             size_t next_arena = 0;
+             auto queue_arena = [&](size_t groups) {
+-                const size_t left = arena_jobs.size() - next_arena;
+-                const size_t take = arena_jobs.size() > fjobs.size()
+-                                    ? left / groups + (left % groups != 0) : left;
+-                const size_t end = next_arena + take;
+-                for (; next_arena < end; ++next_arena) {
+-                    const auto& job = arena_jobs[next_arena];
+-                    if (!cache.fill_slot_queued(job.slot, job.src, err, job.bytes)) {
+-                        arena_failed = true;
+-                        return false;
+-                    }
+-                }
+-                return true;
++                arena_failed = !queue_arena_group(cache, arena_jobs, next_arena, fjobs.size(), groups, err);
++                return !arena_failed;
+             };
+             // Use the shallow queue also after a partial LRU match if
+             // enough of the actual disk work can still use both drives.
+@@ -7505,6 +7542,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
+         static const int d3_parts = std::getenv("STRATA_D3_PARTS") ? std::max(1, std::atoi(std::getenv("STRATA_D3_PARTS"))) : 32;
+         const int parts = std::max(1, std::min(d3_parts, d3_parts / std::max(1, nfr)));
+         const size_t n_host = (size_t) nfr * (size_t) parts;
++        const Ds41FileBlobs* stripe = nullptr;
+         // The source must be the demand reader's pinned slot. Keep the
+         // existing whole-blob path for mixed, speculative and deferred work.
+         if (nfr == 1 && nfg == 1 && parts == int(D3FilePrefix::parts) && d3_file_overlap &&
+@@ -7518,10 +7556,33 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
+             const auto* file = dynamic_cast<const Ds41FileBlobs*>(im.blobs);
+             const int32_t e = ue[fg_u[0]];
+             const size_t bytes = (size_t) BLX(e);
+-            if (file && bytes <= fg_cap[0] && file->expert_bytes(layer, e) == bytes)
++            if (file && bytes <= fg_cap[0] && file->expert_bytes(layer, e) == bytes) {
+                 file_prefix_bytes = D3FilePrefix::boundary(bytes);
++                // Two local NVMe copies. One contiguous read on each
++                // device reduces the number of small reads.
++                // The mirror supplies the shorter prefix so its H2D
++                // can start while the primary finishes the suffix.
++                static const bool paired = [] {
++                    const char* policy = std::getenv("STRATA_MIRROR_POLICY");
++                    const char* bw = std::getenv("STRATA_MIRROR_BW");
++                    return policy && std::atoi(policy) == 2 && bw && std::atof(bw) == 0.33;
++                }();
++                if (paired && gp.rpool->th.size() >= 2 && bytes >= (4u << 20) && bytes <= (16u << 20) &&
++                    !(uintptr_t(fg_src[0]) & 4095) && ((bytes + 4095) & ~size_t(4095)) <= fg_cap[0] &&
++                    file->arena_mirror(layer, e)) {
++                    constexpr size_t unit = 128 * 1024;
++                    file_prefix_bytes = ((bytes * 32 + 50 * unit) / (100 * unit)) * unit;
++                    prefix_ready.left.store(1, std::memory_order_relaxed);
++                    stripe = file;
++                }
++            }
+         }
+-        gp.rpool->start(n_host + n_pj, [&, parts, n_host](size_t r) {
++        gp.rpool->start(stripe ? 2 : n_host + n_pj, [&, parts, n_host, stripe](size_t r) {
++            if (stripe) {
++                stripe->read_stripe(layer, ue[fg_u[0]], file_prefix_bytes, r == 0, (uint8_t*) fg_src[0], fg_cap[0]);
++                if (r == 0) prefix_ready.publish(0);
++                return;
++            }
+ #ifdef STRATA_XOLP2P
+             if (r >= n_host) {   // a P2P request: the NVMe DMAs straight into the VRAM ring
+                 const P2PJob& j = p2p_jobs[r - n_host];
+@@ -8154,21 +8215,24 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
+                 std::fprintf(stderr, "ds41_moe: STRATA_FILE_DEFER=%d: %lld layer calls, %lld experts deferred, %lld dropped\n",
+                              defer_r, (long long) im.fdef_layers, (long long) im.fdef_experts, (long long) im.fdef_dropped);
+         }
++        // dn_ev[0]'s entry waits (including those on s_dem) have all
++        // been submitted. The sum depends on the compute and upload
++        // streams only. s_dem moves cache victims and never touches
++        // out_dev. Let the next dense operation consume the sum while
++        // those moves finish. Still enqueue the join before the callback,
++        // including on its exception path. Exclude RemoteScope: it can
++        // independently add to out_dev on exit.
++        const bool publish_sum = follow && batch_sum && dn && !im.remote && im.cfg.remote_device < 0 &&
++            nt >= 2 && nt <= 7 && !nr &&
++            std::none_of(cls, cls + nu, [](int c) { return c == CPU || c == REMOTE || c == DEFER; });
++        if (publish_sum) ck(cudaEventRecord(gp.dn_ev[0], gp.s), "d3 sum ready");
+         if (swap_pending) {
+             // dem_drain(-1) at entry retired the single-row use of ev_dem[0]. Both streams
+             // are finished before bookkeeping, prefetch reuse, cancellation or the next call.
+             ck(cudaEventRecord(gp.ev_dem[0], gp.s_dem), "d3 swaps record");
+             ck(cudaStreamWaitEvent(gp.s, gp.ev_dem[0], 0), "d3 swaps join");
+         }
+-        // The entry waits on dn_ev[0] have all been submitted. Waits
+-        // capture the record current at submission. Both copy streams
+-        // have already been joined to s and the sum precedes this record.
+-        // RemoteScope can still add to out_dev on exit, independently
+-        // of the other remote backend covered by batch_sum.
+-        if (follow && batch_sum && dn && !im.remote && im.cfg.remote_device < 0 &&
+-            nt >= 2 && nt <= 7 && !nr &&
+-            std::none_of(cls, cls + nu, [](int c) { return c == CPU || c == REMOTE || c == DEFER; })) {
+-            ck(cudaEventRecord(gp.dn_ev[0], gp.s), "d3 sum ready");
++        if (publish_sum) {
+             try {
+                 follow->ready(follow->context, gp.dn_ev[0], im.cfg.cuda_device);
+             } catch (...) {
+@@ -8562,7 +8626,7 @@ static cudaError_t chunk_malloc(Ds41MoeImpl& im, void** p, size_t bytes) {
+ }
+ 
+ /// The prestage region, allocated once (false = prestage off for good: STRATA_PRESTAGE_GIB=0 or no room).
+-bool chunk_pstage_alloc(Ds41MoeImpl& im) {
++bool chunk_pstage_alloc(Ds41MoeImpl& im, int lazy_rows = 0) {
+     Gpu& gp = *im.gpu;
+     if (gp.p_off) return false;
+     if (!gp.p_buf) {
+@@ -8574,17 +8638,32 @@ bool chunk_pstage_alloc(Ds41MoeImpl& im) {
+         // too little once the desktop held a few hundred MB more (fresh 20K prompt OOM, 2026-10-12)
+         const char* kenv = std::getenv("STRATA_PRESTAGE_KEEP_GIB");
+         const size_t want = (size_t) (gib * 1073741824.0), keep = (size_t) ((kenv ? std::atof(kenv) : 3.0) * 1073741824.0);
+-        if (im.retained && want > 0 && fr < want + keep) {
++        // After enc-skip the top layers can be much narrower than
++        // the bottom layers. Their lazy prestage can live beyond the
++        // active K parts instead of evicting another set of experts.
++        // Each previous layer ended with a synchronized weighted sum.
++        const char* eager = std::getenv("STRATA_PRESTAGE_EAGER");
++        const size_t stride = (size_t) im.g.top_k * im.g.n_embd * sizeof(float);
++        if (im.retained && lazy_rows > 0 && gp.c_parts && fr >= keep &&
++            !(eager && std::atoi(eager) == 1) && want >= (256ull << 20) &&
++            gp.c_tok > lazy_rows && stride % 256 == 0 && stride &&
++            want <= (gp.c_tok - lazy_rows) * stride) {
++            gp.p_limit = gp.c_tok - (int64_t) ((want + stride - 1) / stride);
++            gp.p_buf = (uint8_t*) gp.c_parts + gp.p_limit * stride;
++        }
++        if (!gp.p_limit && im.retained && want > 0 && fr < want + keep) {
+             trim_prefix(im, (int64_t) (want + keep - fr) + (64LL << 20), "prestage reserve");
+             if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < want + keep) {
+                 discard_prefix(im, "prestage recheck");
+                 cudaMemGetInfo(&fr, &tot);
+             }
+         }
+-        gp.p_cap = fr > want + keep ? want : (fr > keep ? fr - keep : 0);
++        gp.p_cap = gp.p_limit || fr > want + keep ? want : (fr > keep ? fr - keep : 0);
+         if (std::getenv("STRATA_PSTAGE_TRACE"))   // diagnostic: every prompt's region (release_chunk frees it)
+-            std::fprintf(stderr, "pstage region: %.3f GiB (%.3f GiB free)\n", gp.p_cap / 1073741824.0, fr / 1073741824.0);
+-        if (gib <= 0 || gp.p_cap < ((size_t) 256 << 20) || chunk_malloc(im, &gp.p_buf, gp.p_cap) != cudaSuccess) {
++            std::fprintf(stderr, "pstage region: %.3f GiB (%.3f GiB free)%s\n",
++                         gp.p_cap / 1073741824.0, fr / 1073741824.0, gp.p_limit ? " in parts" : "");
++        if (gib <= 0 || gp.p_cap < ((size_t) 256 << 20) ||
++            (!gp.p_limit && chunk_malloc(im, &gp.p_buf, gp.p_cap) != cudaSuccess)) {
+             (void) cudaGetLastError();
+             gp.p_buf = nullptr;
+             gp.p_off = true;
+@@ -9026,6 +9105,19 @@ static const uint8_t* retained_file_src(const Ds41MoeImpl& im, int64_t layer, in
+     return c.device_slot(slot);
+ }
+ 
++// A short prompt can also use the immutable copies saved for cache regrowth.
++// Only the layer owner reads this list. Recheck after all reservations, since
++// a later publication may have used more of the second pinned half.
++static const uint8_t* saved_tail_src(const Gpu& gp, int64_t layer, int32_t e, int64_t bytes) {
++    if (gp.saved_tail.empty() || !gp.c_bounce[1] || bytes <= 0) return nullptr;
++    for (const auto& item : gp.saved_tail) {
++        if (item.offset < gp.touched) break;  // offsets decrease in slot order
++        if (item.id[1] == layer && item.id[2] == e && item.offset <= gp.c_bhalf - bytes)
++            return gp.c_bounce[1] + item.offset;
++    }
++    return nullptr;
++}
++
+ /// Starts reading `layer`'s file-tier blobs (the routed experts of `ids` that are neither in the VRAM cache, nor in
+ /// the RAM arena, nor the helper's) into the bounce halves.  False = not started (the per-pass reader runs).
+ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, const char* rmask,
+@@ -9090,26 +9182,40 @@ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t*
+         }
+         ra.idx[(size_t) ce.second] = (int32_t) nb;
+         ra.ex[nb] = ce.second;
++        if (ra.half == 1) gp.touched = std::max(gp.touched, ra.offset + b);
+         ra.ptr[nb] = gp.c_bounce[ra.half] + ra.offset;
+         // Keep the exact ticket and bounce reservation even for a D2D candidate.
+         // A zero capacity is a marker, never passed as a blob-source argument.
+-        ra.cap[nb] = retained_file_src(im, layer, ce.second, bl) ? 0 : (size_t) b;
++        const bool cached = retained_file_src(im, layer, ce.second, bl) || saved_tail_src(gp, layer, ce.second, bl);
++        ra.cap[nb] = cached ? 0 : (size_t) b;
+         if (ra.cap[nb]) ra.gb += (double) bl / 1e9;
+         ra.offset += b;
+         ++nb;
+     }
+     static const int threads = std::getenv("STRATA_WAVE_THREADS") ? std::max(1, std::min(64, std::atoi(std::getenv("STRATA_WAVE_THREADS")))) : 32;
+     static const size_t parts = (size_t) (std::getenv("STRATA_WAVE_PARTS") ? std::max(1, std::min(16, std::atoi(std::getenv("STRATA_WAVE_PARTS")))) : 8);
++    const Ds41FileBlobs* queued = nullptr;
+     if (!append) {
+         // Whole reads win on long, fully mirrored queues. Check all possible
+         // later file IDs without issuing reads or changing the published set.
+         ra.bulk = false;
+-        if (threads == 32 && parts == 8 && nb >= 40 && !wave_buffered()) {
++        ra.small = false;
++        constexpr size_t whole_min = 32;
++        if (threads == 32 && parts == 8 && nb >= 5 && !wave_buffered()) {
+             if (auto* file = dynamic_cast<Ds41FileBlobs*>(im.blobs)) {
+                 size_t disk = 0;
+                 for (size_t q = 0; q < nb; ++q)
+                     if (ra.cap[q] && !file->has_seed_copy(layer, ra.ex[q])) ++disk;
+-                if (disk >= 40) {
++                // A short queue has enough parallel reads with four parts
++                // and eight readers. Preserve the higher depth for a single
++                // miss and for other storage profiles.
++                if (disk >= 5 && disk < whole_min) {
++                    std::vector<std::array<int64_t, 3>> jobs;
++                    for (size_t q = 0; q < nb; ++q)
++                        if (ra.cap[q]) jobs.push_back({0, layer, ra.ex[q]});
++                    ra.small = file->seed_mostly_mirrored(jobs, 5);
++                }
++                if (disk >= whole_min) {
+                     std::vector<std::array<int64_t, 3>> possible;
+                     possible.reserve((size_t) NX);
+                     for (int32_t e = 0; e < NX; ++e)
+@@ -9127,16 +9233,24 @@ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t*
+                             possible.clear();
+                             for (size_t q = 0; q < nb; ++q)
+                                 if (ra.cap[q]) possible.push_back({0, layer, ra.ex[q]});
+-                            ra.bulk = file->seed_mostly_mirrored(possible, 40);
++                            ra.bulk = file->seed_mostly_mirrored(possible, whole_min);
+                         }
+                     }
+                 }
++                // Four whole-blob readers share one queue on the local
++                // 3:1 setup. Leave depth and part policy overrides intact.
++                static const double bw = std::getenv("STRATA_MIRROR_BW") ? std::atof(std::getenv("STRATA_MIRROR_BW")) : 0.5;
++                if ((ra.small || ra.bulk) && disk <= 65 && std::max(n, prefix_total) <= 1024 &&
++                    bw >= 0.30 && bw <= 0.36) {
++                    queued = file;
++                    ra.bulk = true;  // keep P = 1 for all future publications
++                }
+             }
+         }
+     }
+     // Every append must count tickets with the same multiplier as the
+     // workers. The workers capture P by value, including on cancellation.
+-    const size_t P = ra.bulk ? 1 : parts;
++    const size_t P = ra.bulk ? 1 : ra.small ? 4 : parts;
+     if (append) {
+         ra.filled = nb;
+         if (!early) ra.expected_ids = nullptr;
+@@ -9187,10 +9301,10 @@ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t*
+     ra.t0 = now_ms();
+     ra.t_last.store(ra.t0);
+     ra.layer = layer;
+-    const int nth = (int) std::min<size_t>(ra.bulk ? 5 : (size_t) threads, ra.ex.size() * P);
++    const int nth = (int) std::min<size_t>(queued ? 4 : ra.bulk ? 5 : ra.small ? 8 : (size_t) threads, ra.ex.size() * P);
+     try {
+         for (int k = 0; k < nth; ++k)
+-            ra.th.emplace_back([&im, &ra, layer, nb, P]() {
++            ra.th.emplace_back([&im, &ra, layer, nb, P, queued, k]() {
+                 for (;;) {
+                     const size_t x = ra.next.fetch_add(1);
+                     if (x >= nb * P) {
+@@ -9205,7 +9319,8 @@ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t*
+                     }
+                     const size_t q = x / P;
+                     if (ra.cap[q]) {
+-                        if (wave_buffered() && P == 1) im.blobs->read(layer, ra.ex[q], ra.ptr[q]);
++                        if (queued) queued->read_queued(layer, ra.ex[q], ra.ptr[q], ra.cap[q], k == 3);
++                        else if (wave_buffered() && P == 1) im.blobs->read(layer, ra.ex[q], ra.ptr[q]);
+                         else im.blobs->read_part_cap(layer, ra.ex[q], (int) (x % P), (int) P, ra.ptr[q], ra.cap[q]);
+                     }
+                     if (P == 1 || ra.pdone[q].fetch_add(1, std::memory_order_acq_rel) + 1 == (int) P) {
+@@ -9338,6 +9453,18 @@ static void exl3_chunk_launch(Gpu& gp, const std::vector<int32_t>& es, const std
+     }
+ }
+ 
++// Kept-cache, single-device MMVQ calls: stream smaller groups through
++// the two GPU halves. Every expert still uses the same MMVQ and writes
++// to its own parts. The pinned reader queue keeps its original capacity.
++static int64_t short_stage_saving(const Ds41MoeImpl& im, int64_t n) {
++    if (!im.gpu || im.gpu->c_ready || !im.gpu->cache || im.cfg.no_cache || im.cfg.chunk_prestage ||
++        im.cfg.remote_device >= 0 || im.gpu->rchunk || im.gpu->remote || im.g.has_exl3() ||
++        im.g.n_experts != 384 || im.g.top_k != 6 || im.g.n_embd != 5120 || im.blob > (32LL << 20) ||
++        n < 1 || n > 512 || !short_mmvq_on() || n * im.g.top_k >= pstage_rpe_min() * im.g.n_experts ||
++        std::getenv("MIMO_CHUNK_STAGE_MIB")) return 0;
++    return 2LL * (1024 - 384) << 20;
++}
++
+ // x_dev (run_chunk_xdev, a "wide" call): the n input rows are already on the card and the sums go to out_dev - no c_x,
+ // no c_out, no pinned landing pad, and the MMVQ buffers only when a launch needs them (the MMQ path never does).
+ // Same kernels on the same rows: the sums are the classic call's bits.
+@@ -9374,6 +9501,20 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+     const double t0 = now_ms();
+     Ds41MoeStats st;
+ 
++    if (gp.p_limit && n > gp.p_limit) {
++        // A larger later batch needs the borrowed rows. Lazy fills
++        // only run within their layer. Discard any old view before
++        // writing the rows or replacing c_parts.
++        ck(cudaStreamSynchronize(gp.s_cp), "pstage release");
++        gp.p_limit = 0;
++        gp.p_buf = nullptr;
++        gp.p_cap = 0;
++        gp.p_layer = -1;
++        gp.p_used_rec = false;
++        if (gp.p_copied) cudaEventDestroy(gp.p_copied);
++        if (gp.p_used) cudaEventDestroy(gp.p_used);
++        gp.p_copied = gp.p_used = nullptr;
++    }
+     if (n > gp.c_tok) {   // (re)allocate the DEVICE buffers for n tokens (release_chunk gives them back)
+         for (void* p : {gp.c_x, gp.c_xq, gp.c_parts, gp.c_scratch, gp.c_dst, gp.c_tokv, gp.c_w, gp.c_out}) if (p) cudaFree(p);
+         gp.c_x = gp.c_xq = gp.c_scratch = gp.c_out = nullptr;
+@@ -9457,6 +9598,12 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+             }
+         }
+ #endif
++        // The DMA loop splits on c_half / SL. The independent host
++        // queue uses c_bhalf / BLA, including across later prompts.
++        if (wide) {
++            const int64_t saved = short_stage_saving(im, n);
++            if (saved) gp.c_half = std::min<int64_t>(gp.c_half, (1024LL << 20) - saved / 2);
++        }
+         // prestage: one device half holds a whole layer (every expert at the MMQ stride, <= blob + 1 MiB each)
+         if (im.cfg.chunk_prestage)
+             gp.c_half = std::max<int64_t>(gp.c_half, im.g.n_experts * (im.blob + 1048576));
+@@ -9851,7 +9998,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+     // numerics, without DMAing the ~40% of a small turn's layer it never uses
+     // (first_pass: once per layer, marking the routed arena experts of EVERY format class - the eager fill covers all
+     // classes too, and a later class pass must find its experts in the region exactly as it would have)
+-    if (gp.p_lazy_layer == (int) layer && first_pass && gp.s_cp && gp.arena.base && !gp.p_off && chunk_pstage_alloc(im)) {
++    if (gp.p_lazy_layer == (int) layer && first_pass && gp.s_cp && gp.arena.base && !gp.p_off && chunk_pstage_alloc(im, wide ? n : 0)) {
+         gp.p_lazy_layer = -1;
+         std::vector<int32_t> routed((size_t) NX, 0);
+         int nr = 0;
+@@ -9937,7 +10084,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+     stream_e.insert(stream_e.end(), order[2].begin(), order[2].end());
+     for (int32_t e : stream_e) ent_str += cnt[(size_t) e];
+     const size_t nA = arena_e.size(), nF = order[2].size();
+-    int64_t d2d_copies = 0;
++    int64_t cached_copies = 0;
+     // ---- chunk_prefetch: layer l's file-tier experts may already sit in a pinned slab (read while layer l-1 ran).
+     // The slab holds EVERY file-tier expert of the layer, so this pass's own file-tier set is a subset of it; if it
+     // is not (a stale slab, or no slab), the on-demand wave reader below runs exactly as before.
+@@ -10023,6 +10170,10 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+         // the bounce slots are shared by every class pass: the previous pass returned (non-last passes do not
+         // sync) with its DMAs out of them possibly still queued on s_cp - the readers must not overwrite them yet
+         ck(cudaStreamSynchronize(gp.s_cp), "bounce free");
++        if (nF > slots_half) {
++            const int64_t used = (int64_t) std::min(slots_half, nF - slots_half) * BLA;
++            gp.touched = std::max(gp.touched, used);
++        }
+         t_rd0 = now_ms();
+         start_wave();
+     }
+@@ -10155,8 +10306,11 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+                     if (const uint8_t* p = retained_file_src(im, layer, e, BL)) {
+                         src = p;
+                         retained_copy = true;
++                    } else if (const uint8_t* saved = saved_tail_src(gp, layer, e, BL)) {
++                        src = saved;  // same H2D as a completed reader ticket
++                        ++cached_copies;
+                     } else {
+-                        // The prefix may have been discarded after ticket publication.
++                        // The copy may have been evicted or overwritten since publication.
+                         // Readers left this reserved, aligned slot untouched.
+                         const double tw = now_ms();
+                         im.blobs->read_part_cap(layer, e, 0, 1, ra.ptr[(size_t) q], (size_t) BLA);
+@@ -10189,7 +10343,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+             } else if (retained_copy) {
+                 ck(cudaMemcpyAsync(d, src, (size_t) BL, cudaMemcpyDeviceToDevice, gp.s_cp), "retain: file D2D");
+                 im.retained_pending = true;
+-                ++d2d_copies;
++                ++cached_copies;
+                 // Statistics only. Routing, the stream order and the MMQ descriptors stay unchanged.
+                 ent_hit += cnt[(size_t) stream_e[i]];
+                 ent_str -= cnt[(size_t) stream_e[i]];
+@@ -10230,7 +10384,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
+         ck(cudaEventRecord(gp.c_used[h], gp.s), "used");
+     }
+     for (auto& t : readers) t.join();
+-    const int64_t n_file = (int64_t) nF - d2d_copies;
++    const int64_t n_file = (int64_t) nF - cached_copies;
+     if (prof && nF && pf_slab < 0 && !use_ra) {
+         g_cprof.file_rd += now_ms() - t_rd0;
+         g_cprof.rd_busy += t_rd_last.load() - t_rd0;
+@@ -10841,6 +10995,7 @@ void Ds41MoeTier::release_for_batch(int64_t retain_bytes) {
+ #if defined(DS4_MOE_CUDA)
+     drop_retained("release");
+     if (!im_->gpu || !im_->gpu->cache) return;
++    im_->gpu->saved_tail.clear();
+     const bool synced = cudaDeviceSynchronize() == cudaSuccess;   // no copy or kernel may still read a slot
+     // warm_reseed (STRATA_WARM_RESEED=1 = on; OFF by default until it shows an effect): before the slots go, record
+     // what held them and when it was last used.  The seed after this release puts those experts back first, so a
+@@ -10873,14 +11028,21 @@ void Ds41MoeTier::release_for_batch(int64_t retain_bytes) {
+         const int64_t skip = head ? std::atoll(head) : 0;
+         std::string why = "ineligible tier or incomplete cache";
+         int active = -1;
++        // A short regrow for graph headroom still leaves a complete live
++        // prefix. The unmapped tail is safe to discard with this cache if
++        // the pending slots cover exactly that suffix and no live slots.
++        const int64_t live = c.slots();
++        bool suffix = c.full_slots() - live == (int64_t) im_->shrunk.size();
++        for (size_t i = 0; suffix && i < im_->shrunk.size(); ++i)
++            suffix = im_->shrunk[i][0] == live + (int64_t) i;
+         const char* rebal = std::getenv("STRATA_ARENA_REBAL");
+         if (synced && skip > 0 && rebal && rebal[0] == '0' && !im_->g.has_exl3() &&
+             im_->cfg.arena_skip_resident && !im_->cfg.no_cache &&
+             im_->cfg.slots <= 0 && im_->mixed_sizes && im_->g.per_expert() && keep_cache_mode() &&
+             im_->blobs && im_->blobs->has_range_reads() && !wave_buffered() &&
+             !im_->rebal && !im_->remote && !gp.remote && !gp.rchunk && !im_->cstage && gp.lru_pend < 0 &&
+-            im_->warm.empty() && im_->shrunk.empty() && c.segmented() && c.segment_bytes() > 0 &&
+-            c.slots() == c.full_slots() && c.resident() == c.slots() && im_->admitted == c.slots() &&
++            im_->warm.empty() && suffix && c.segmented() && c.segment_bytes() > 0 &&
++            c.resident() == live && im_->admitted == live &&
+             cudaGetDevice(&active) == cudaSuccess && (im_->cfg.cuda_device < 0 || active == im_->cfg.cuda_device)) {
+             const int64_t seg = c.segment_bytes();
+             const int64_t bound = std::min(retain_bytes, c.bytes_of(skip)) / seg * seg;
+@@ -10898,6 +11060,7 @@ void Ds41MoeTier::release_for_batch(int64_t retain_bytes) {
+         if (!im_->retained) std::fprintf(stderr, "retain: full release (%s)\n", why.c_str());
+     }
+     im_->gpu->cache.reset();
++    im_->shrunk.clear();  // this slot list cannot be regrown into the next seed
+     im_->admitted = 0;
+     im_->pf_n = 0;             // staged prefetches are keyed by expert, not slot - but they belong to the old decode
+     im_->vlast.clear();        // the LRU order restarts from the next seed (lru_seed_order)
+@@ -10965,6 +11128,36 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool
+             if (sl >= keep) gone.push_back({sl, (int32_t) l, (int32_t) e});
+         }
+     std::sort(gone.begin(), gone.end());
++    // The cold end of the LRU can contain experts backed only by the
++    // file. Save them in idle pinned space both for regrowth and
++    // to avoid reading the same experts again during this prompt.
++    Gpu& gp = *im_->gpu;
++    if (!more) {
++        gp.saved_tail.clear();
++        gp.touched = 0;
++        if (seed_waves_available(*im_) && gp.c_bhalf >= 2 * ((im_->blob + 4095) & ~int64_t(4095)) &&
++            im_->g.n_layers == 40 && NX == 384 && im_->cfg.remote_device < 0) {
++            int64_t end = gp.c_bhalf;
++            for (const auto& j : gone) {
++                if (gp.arena.ptr(j[1], j[2])) continue;
++                const int64_t bytes = im_->bl[(size_t) im_->g.cls(j[1], j[2])];
++                if (bytes <= 0 || c.slot_room(j[0]) != (uint64_t) bytes || end < bytes) continue;
++                end -= bytes;
++                gp.saved_tail.push_back({j, end});
++            }
++            bool ok = true;
++            for (const auto& item : gp.saved_tail) {
++                const int32_t sl = item.id[0];
++                if (cudaMemcpyAsync(gp.c_bounce[1] + item.offset, c.device_slot(sl), c.slot_room(sl),
++                                    cudaMemcpyDeviceToHost, (cudaStream_t) 0) != cudaSuccess) { ok = false; break; }
++            }
++            if (!gp.saved_tail.empty() && (cudaStreamSynchronize((cudaStream_t) 0) != cudaSuccess || !ok)) {
++                gp.saved_tail.clear();
++                err = "shrink_cache_for: tail download failed";
++                return -1;
++            }
++        }
++    }
+     const int64_t n = c.evict_from(keep);
+     if (!c.shrink(keep_boundary, err)) return -1;
+     im_->admitted = im_->admitted > n ? im_->admitted - n : 0;
+@@ -11035,14 +11228,38 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
+     }
+     std::vector<std::array<int64_t, 3>> fjobs;   // slot, layer, expert (not in the arena: read from the file)
+     int64_t added = 0;
++    // A short grow or an extra shrink can change the slot list. Match
++    // the complete identity in slot order and consume these copies once.
++    std::vector<Gpu::SavedTail> saved;
++    saved.swap(im_->gpu->saved_tail);
++    // Error paths, including a failed LEND rollback, must not leave
++    // copies from the shared buffers pending when the readers restart.
++    struct RegrowGuard {
++        bool pending = true;
++        ~RegrowGuard() { if (pending) (void) cudaStreamSynchronize((cudaStream_t) 0); }
++    } guard;
++    const bool waves = seed_waves_available(*im_);
++    std::vector<ArenaFill> pending;
++    size_t next = 0, restored = 0;
+     size_t consumed = 0;
+     for (; consumed < im_->shrunk.size(); ++consumed) {
+         const auto& j = im_->shrunk[consumed];
+         if (j[0] >= c.slots()) break;   // a short grow (VRAM taken meanwhile): keep the tail for a later regrow
+         if (c.admit_at(j[1], j[2], j[0]) < 0) continue;   // re-admitted elsewhere meanwhile - leave the slot empty
+         const int64_t BL = im_->bl[(size_t) im_->g.cls(j[1], j[2])];
+-        if (const uint8_t* p = im_->gpu->arena.ptr(j[1], j[2])) {
+-            if (!c.fill_slot_queued(j[0], p, err, BL)) { im_->shrunk.clear(); return -1; }
++        const uint8_t* p = im_->gpu->arena.ptr(j[1], j[2]);
++        const bool defer_arena = p && waves && !fjobs.empty();
++        while (next < saved.size() && saved[next].id[0] < j[0]) ++next;
++        if (!p && next < saved.size() && saved[next].id == j && saved[next].offset >= im_->gpu->touched) {
++            p = im_->gpu->c_bounce[1] + saved[next].offset;
++            ++restored;
++        }
++        if (p) {
++            // Keep an all-RAM restore immediate. Once a file miss
++            // needs the wave buffers, interleave subsequent RAM fills.
++            // Submit saved copies before any readers can resume.
++            if (defer_arena) pending.push_back({j[0], p, BL});
++            else if (!c.fill_slot_queued(j[0], p, err, BL)) { im_->shrunk.clear(); return -1; }
+         } else {
+             fjobs.push_back({j[0], j[1], j[2]});
+         }
+@@ -11051,19 +11268,18 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
+     // the file-tier part, read by up to 8 threads as the seed does (one blocking reader made a V4 regrow of 325 experts,
+     // 57 of them from the file, take 1.3 s - more than re-seeding the whole cache)
+     // Reuse the completed prompt's idle pinned halves, exactly as in seed().
+-    // RAM fills are already queued. The file readers can run during those DMAs
+-    // without a fresh cudaMallocHost or a blocking copy per reader on stream 0.
+-    if (!fjobs.empty() && seed_waves_available(*im_)) {
++    if (!fjobs.empty() && waves) {
+         bool ok = false;
+         try {
+-            ok = seed_file_waves(*im_, fjobs, err, [](size_t) { return true; });
++            size_t next_arena = 0;
++            auto queue_arena = [&](size_t groups) {
++                return queue_arena_group(c, pending, next_arena, fjobs.size(), groups, err);
++            };
++            ok = seed_file_waves(*im_, fjobs, err, queue_arena, 8, restored != 0);
+         } catch (...) {
+             err = "regrow_cache: file reader setup failed";
+         }
+         if (!ok) {
+-            // Readers are joined. Drain any outstanding reads of the shared
+-            // host halves before the caller tears down the failed cache.
+-            (void) cudaStreamSynchronize((cudaStream_t) 0);
+             im_->shrunk.clear();
+             return -1;
+         }
+@@ -11098,6 +11314,7 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
+         if (bad) { err = terr.empty() ? "regrow_cache: file fill failed" : terr; im_->shrunk.clear(); return -1; }
+     }
+     if (cudaStreamSynchronize((cudaStream_t) 0) != cudaSuccess) { err = "regrow_cache: queued fills failed"; im_->shrunk.clear(); return -1; }
++    guard.pending = false;
+     static const bool check = std::getenv("DS41_CHECK_ARENA") != nullptr;
+     if (check) {   // every refilled slot against the file, byte for byte
+         std::vector<uint8_t> ref((size_t) im_->blob), got((size_t) im_->blob);
+@@ -11112,6 +11329,7 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
+         std::fprintf(stderr, "[keep-chk] %lld refilled slots checked, %lld bad\n", (long long) n, (long long) bad);
+     }
+     im_->admitted += added;
++    if (!saved.empty()) std::fprintf(stderr, "serve: restored %zu of %zu saved tail experts\n", restored, saved.size());
+     std::fprintf(stderr, "serve: cache regrown: %lld experts back (%zu from the file) in %.0f ms\n", (long long) added,
+                  fjobs.size(), now_ms() - t0);
+     im_->shrunk.erase(im_->shrunk.begin(), im_->shrunk.begin() + (ptrdiff_t) consumed);
+@@ -11139,7 +11357,8 @@ bool Ds41MoeTier::release_prestage() {
+     if (!im_->gpu || !im_->gpu->p_buf) return false;
+     Gpu& gp = *im_->gpu;
+     cudaDeviceSynchronize();   // no DMA into it and no expert kernel reading from it is still in flight
+-    cudaFree(gp.p_buf);
++    if (!gp.p_limit) cudaFree(gp.p_buf);
++    gp.p_limit = 0;
+     if (gp.p_copied) cudaEventDestroy(gp.p_copied);
+     if (gp.p_used) cudaEventDestroy(gp.p_used);
+     gp.p_buf = nullptr;
+@@ -11232,7 +11451,8 @@ void Ds41MoeTier::release_chunk() {
+     gp.c_ready = false;
+     gp.c_pre_layer = gp.c_pre_half = -1;
+     gp.c_pre_e.clear();
+-    if (gp.p_buf) cudaFree(gp.p_buf);
++    if (gp.p_buf && !gp.p_limit) cudaFree(gp.p_buf);
++    gp.p_limit = 0;
+     if (gp.p_copied) cudaEventDestroy(gp.p_copied);
+     if (gp.p_used) cudaEventDestroy(gp.p_used);
+     gp.p_buf = nullptr;
+@@ -11307,6 +11527,15 @@ void Ds41MoeTier::cancel_chunk_prefix() {
+ #endif
+ }
+ 
++int64_t Ds41MoeTier::short_stage_bytes_saved(int64_t n) const {
++#if defined(DS4_MOE_CUDA)
++    return short_stage_saving(*im_, n);
++#else
++    (void) n;
++    return 0;
++#endif
++}
++
+ bool Ds41MoeTier::chunk_xdev_ok() const {
+ #if defined(DS4_MOE_CUDA)
+     // the STRATA_DS41_REMOTE helper process takes host rows: those runs keep run_chunk_dev.  --remote-device (RemoteTier)
+@@ -11799,6 +12028,25 @@ bool Ds41MoeTier::resident(int64_t layer, int64_t expert) const {
+     return false;
+ }
+ 
++bool Ds41MoeTier::local_biases(float * out, int64_t layers, int64_t experts, float bonus, float penalty) const {
++#if defined(DS4_MOE_CUDA)
++    if (!im_ || !im_->gpu || im_->remote || im_->gpu->remote) return false;
++    const auto & gp = *im_->gpu;
++    const auto & arena = gp.arena;
++    if (!gp.cache || !arena.base || layers != arena.n_layers || experts != arena.n_experts) return false;
++    for (int64_t l = 0; l < layers; ++l) {
++        for (int64_t e = 0; e < experts; ++e) {
++            const auto i = (size_t) (l * experts + e);
++            out[i] = gp.cache->slot_of(l, e) >= 0 ? bonus : (arena.slot_of[i] < 0 ? -penalty : 0.0f);
++        }
++    }
++    return true;
++#else
++    (void) out; (void) layers; (void) experts; (void) bonus; (void) penalty;
++    return false;
++#endif
++}
++
+ double Ds41MoeTier::arena_gib() const {
+ #if defined(DS4_MOE_CUDA)
+     return im_->gpu ? (double) im_->gpu->arena.bytes / 1073741824.0 : 0.0;
+@@ -13126,6 +13374,11 @@ void Ds41FileBlobs::read_part_cap(int64_t layer, int64_t expert, int part, int n
+ 
+ void Ds41FileBlobs::read_range_cap(int64_t layer, int64_t expert, uint64_t lo, uint64_t hi, int part, int nparts,
+                                    uint8_t* dst, size_t cap) const {
++    read_range_on(layer, expert, lo, hi, part, nparts, dst, cap, -1);
++}
++
++void Ds41FileBlobs::read_range_on(int64_t layer, int64_t expert, uint64_t lo, uint64_t hi, int part, int nparts,
++                                  uint8_t* dst, size_t cap, int drive) const {
+     Span s[3];
+     spans(layer, expert, s);
+     uint64_t at = 0;
+@@ -13163,7 +13416,7 @@ void Ds41FileBlobs::read_range_cap(int64_t layer, int64_t expert, uint64_t lo, u
+     auto cheaper_m = [&] { return (double) (inflight[1].load() + nb) / mbw < (double) (inflight[0].load() + nb); };
+     if (mpol == 2) {
+         std::lock_guard<std::mutex> lk(inflight_mu);
+-        to_m = mo != ~0ull && cheaper_m();
++        to_m = mo != ~0ull && (drive < 0 ? cheaper_m() : drive == 1);
+         inflight[to_m ? 1 : 0] += nb;
+     } else {
+         if (mo != ~0ull) {
+diff --git a/tools/v41/engine/ds41_moe.hpp b/tools/v41/engine/ds41_moe.hpp
+index 2cf85d74b..ec36ecf53 100644
+--- a/tools/v41/engine/ds41_moe.hpp
++++ b/tools/v41/engine/ds41_moe.hpp
+@@ -282,6 +282,10 @@ public:
+         return part_direct_ && direct_ok_ && pfd_ >= 0 && !x3_experts_ &&
+                k < poff_.size() && poff_[k] != ~0ull && !published_.load(std::memory_order_acquire);
+     }
++    bool arena_mirror(int64_t layer, int64_t expert) const {
++        const size_t k = (size_t)(layer*g_.n_experts + expert);
++        return mfd_ >= 0 && k < moff_.size() && moff_[k] != ~0ull && arena_primary(layer, expert);
++    }
+     bool seed_fully_mirrored(const std::vector<std::array<int64_t, 3>>& jobs) const;
+     bool seed_mostly_mirrored(const std::vector<std::array<int64_t, 3>>& jobs, size_t min_disk = 64) const;
+     bool has_seed_copy(int64_t layer, int64_t expert) const;
+@@ -296,6 +300,15 @@ public:
+         read_part_cap(layer, expert, part, nparts, dst, 0);
+     }
+     void read_part_cap(int64_t layer, int64_t expert, int part, int nparts, uint8_t* dst, size_t cap) const override;
++    // D3 single miss. A failed mirror read retries the same range on
++    // the primary, never touching the other reader's destination.
++    void read_stripe(int64_t layer, int64_t expert, size_t split, bool first, uint8_t* dst, size_t cap) const {
++        read_range_on(layer, expert, first ? 0 : split, first ? split : expert_bytes(layer, expert),
++                      first ? 0 : 1, 2, dst, cap, first ? 1 : 0);
++    }
++    void read_queued(int64_t layer, int64_t expert, uint8_t* dst, size_t cap, bool mirror) const {
++        read_range_on(layer, expert, 0, expert_bytes(layer, expert), 0, 1, dst, cap, mirror ? 1 : 0);
++    }
+     bool has_range_reads() const override { return true; }
+     void read_range_cap(int64_t layer, int64_t expert, uint64_t lo, uint64_t hi, int part, int nparts, uint8_t* dst,
+                         size_t cap) const override;
+@@ -327,6 +340,8 @@ public:
+                       std::string& err, const std::vector<char>* skip = nullptr) const;
+ 
+ private:
++    void read_range_on(int64_t layer, int64_t expert, uint64_t lo, uint64_t hi, int part, int nparts,
++                       uint8_t* dst, size_t cap, int drive) const;
+     struct Span { uint64_t off = 0, bytes = 0; };
+     void spans(int64_t l, int64_t e, Span s[3]) const;
+     /// One 4096-aligned `pread` of [off, off+n) through the O_DIRECT twin fd, sliced out of `scratch`.  False when
+@@ -626,6 +641,8 @@ public:
+     int64_t blob_bytes(int64_t layer) const;   ///< one expert's gate+up+down bytes in `layer` (0 if not routed)
+     /// Whether `expert` of `layer` is resident in a VRAM slot right now (false in CPU-only mode).
+     bool resident(int64_t layer, int64_t expert) const;
++    // Local VRAM/RAM/file snapshot at the end of a pass.
++    bool local_biases(float * out, int64_t layers, int64_t experts, float bonus, float penalty) const;
+     /// Whether `expert` of `layer` is in the host arena or on the remote card - anywhere but the file tier (false in
+     /// CPU-only mode and for the file tier).
+     bool in_arena(int64_t layer, int64_t expert) const;
+@@ -674,6 +691,9 @@ public:
+     bool run_chunk_xdev(int64_t layer, int n, const int32_t* ids, const float* w, const float* x_dev, void* out_dev);
+     /// run_chunk_xdev can run: a GPU tier without a remote helper card.
+     bool chunk_xdev_ok() const;
++
++    /// VRAM saved across both staging halves of a wide short MMVQ call.
++    int64_t short_stage_bytes_saved(int64_t n) const;
+     /// For one wide prompt call. Start reading known file experts after the first dense span.
+     /// Pass the same ID base to run_chunk_xdev and cancel on all early returns.
+     bool chunk_prefix_ok(int64_t layer, int n) const;
+-- 
+2.53.0
+
